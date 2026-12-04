@@ -38,6 +38,7 @@ import re
 import ssl
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,11 +46,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .decision import ToolCall
-from .mcp_gateway import INVALID_REQUEST, PARSE_ERROR, McpGateway
+from .mcp_gateway import INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR, McpGateway
 
 MODERN = "2026-07-28"  # first revision with mirrored headers; later ones compare >= this
 HEADER_MISMATCH = -32020
-INTERNAL_ERROR = -32603
 PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
 NAME_FIELD = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 ROUTING_HEADERS = ("mcp-protocol-version", "mcp-method", "mcp-name")
@@ -78,6 +78,7 @@ _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _MAX_SCHEMA_DEPTH = 32
 _MAX_RESUME = 10_000
 _SCHEMA_PAGES = 20
+_REFETCH_S = 5.0  # a client sending bad Mcp-Param-* must not turn the gateway into an amplifier
 
 
 class Rejected(Exception):
@@ -287,6 +288,7 @@ class HttpGateway:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._schemas: dict[str, dict[tuple[str, ...], str]] = {}  # tool -> x-mcp-header map
+        self._fetched_at = float("-inf")
         # (session id, json(id)) -> pending work for responses that arrive on a
         # resumed GET stream (pre-2026 sessions only).
         self._resume: OrderedDict[tuple[str, str], ToolCall | str] = OrderedDict()
@@ -321,7 +323,14 @@ class HttpGateway:
             return self._schemas.get(tool)
 
     def fetch_schemas(self, headers: dict[str, str], meta: Any) -> None:
-        """Ask the upstream for tools/list (paginated) to learn x-mcp-header maps."""
+        """Ask the upstream for tools/list (paginated) to learn x-mcp-header maps.
+
+        At most once per ``_REFETCH_S``; within that window the cache is the answer.
+        """
+        with self._lock:
+            if time.monotonic() - self._fetched_at < _REFETCH_S:
+                return
+            self._fetched_at = time.monotonic()
         cursor = None
         for page in range(_SCHEMA_PAGES):
             params: dict[str, Any] = {}
@@ -594,12 +603,17 @@ class _Handler(BaseHTTPRequestHandler):
         id_ = msg.get("id") if msg is not None else None
         session = self.headers.get("Mcp-Session-Id") or ""
         conn = self.gw.connect(self.gw.timeout)
+        sent = False
         try:
             try:
+                conn.connect()  # a refused connection means the request never left
+                sent = True
                 conn.request(verb, self.gw.upstream_target, body=body, headers=headers)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 self.gw.core.interlock.audit.event("mcp_upstream_error", error=str(e)[:300])
+                if sent and isinstance(work, ToolCall):
+                    self.gw.core.lost(work, f"upstream connection failed: {e}"[:300])
                 if verb == "POST" and id_ is not None:
                     self._rpc_error(502, id_, INTERNAL_ERROR, "upstream MCP server unavailable")
                 else:
@@ -623,22 +637,44 @@ class _Handler(BaseHTTPRequestHandler):
             self._relay_sse(resp, passthrough, id_, work, session)
             return
 
-        data = resp.read(self.gw.max_body * 16 + 1)
+        try:
+            data = resp.read(self.gw.max_body * 16 + 1)
+        except (OSError, http.client.HTTPException) as e:
+            self._upstream_failed(id_, work, f"upstream response cut off: {e}")
+            return
+        out = None
         if ctype == "application/json" and data:
             try:
                 out = json.loads(data)
             except ValueError:
                 out = None
-            if isinstance(out, dict):
-                if work is not None and _is_response(out) and out.get("id") == id_:
-                    self.gw.process(out, work)
+        if work is not None:
+            # A request we are tracking must get its JSON-RPC answer. Anything
+            # else (wrong id, text/plain, an empty 200, a 5xx page) means the
+            # result was never checked: never relay it as if it had been.
+            if _is_response(out) and out.get("id") == id_:
+                self.gw.process(out, work)
                 self._send(resp.status, _dumps(out).encode(), "application/json", passthrough)
                 return
-            if 200 <= resp.status < 300:
-                self._plain(502, "upstream sent a malformed JSON-RPC message")
+            if 200 <= resp.status < 300 or resp.status >= 500:
+                self._upstream_failed(id_, work, f"no JSON-RPC answer (HTTP {resp.status})")
                 return
+            # 4xx (auth challenge, expired session): the request was refused, nothing ran.
+        elif isinstance(out, dict):
+            self._send(resp.status, _dumps(out).encode(), "application/json", passthrough)
+            return
+        elif ctype == "application/json" and data and 200 <= resp.status < 300:
+            self._plain(502, "upstream sent a malformed JSON-RPC message")
+            return
         # Empty 202s, auth challenges, plain-text errors: not MCP messages, relay as-is.
         self._send(resp.status, data, resp.getheader("Content-Type") or "text/plain", passthrough)
+
+    def _upstream_failed(self, id_: Any, work: ToolCall | str | None, why: str) -> None:
+        """The upstream took the request but gave no usable answer. Fail closed."""
+        self.gw.core.interlock.audit.event("mcp_upstream_error", error=why[:300])
+        if isinstance(work, ToolCall):
+            self.gw.core.lost(work, why)
+        self._rpc_error(502, id_, INTERNAL_ERROR, "upstream MCP server gave no valid answer")
 
     def _relay_sse(
         self,
@@ -685,8 +721,13 @@ class _Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             pass  # upstream dropped; client may resume with Last-Event-ID
         finally:
-            if not done and session and work is not None:
-                self.gw.park(session, id_, work)
+            if not done and work is not None:
+                if session:
+                    # Legacy session: the client may resume the stream (Last-Event-ID).
+                    self.gw.park(session, id_, work)
+                elif isinstance(work, ToolCall):
+                    # 2026-07-28 has no resumption: the answer is gone for good.
+                    self.gw.core.lost(work, "event stream ended before the result")
 
 
 def serve_http(gateway: HttpGateway, host: str, port: int, policy_path: str | None = None) -> None:

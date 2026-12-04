@@ -68,6 +68,8 @@ class Upstream:
         self.received: list[tuple[dict[str, str], dict]] = []
         self.sse = False
         self.curtain = "clear"
+        self.fail = None  # "plain" | "drop" | "cut": misbehave on this method
+        self.fail_method = "tools/call"
         up = self
 
         class H(BaseHTTPRequestHandler):
@@ -84,6 +86,8 @@ class Upstream:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                if up.fail and msg.get("method") == up.fail_method:
+                    return self.misbehave(up.fail)
                 result = up.answer(msg)
                 reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
                 if up.sse:
@@ -107,6 +111,25 @@ class Upstream:
                 self.send_header("X-Upstream", "yes")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def misbehave(self, how):
+                self.close_connection = True
+                if how == "drop":  # took the request, died before answering
+                    self.connection.shutdown(2)
+                    return
+                if how == "plain":  # 200 that is not a JSON-RPC message
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                # "cut": event stream that ends before the response
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b": working\n\n")
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.srv.serve_forever, args=(0.05,), daemon=True).start()
@@ -376,3 +399,46 @@ def test_audit_to_stream_chains_and_does_not_close():
     assert not buf.closed
     records = [json.loads(line) for line in buf.getvalue().splitlines()]
     assert [r["kind"] for r in records] == ["start", "estop"] and audit.verify(records)[0]
+
+
+# ----------------------------------------------- unknown outcome = fault
+
+
+@pytest.mark.parametrize("how", ["plain", "drop", "cut"])
+def test_actuator_call_without_an_answer_latches_estop(cell, how):
+    up, il, _, port = cell
+    up.fail = how
+    r, out = tool_call(port, 20, "set_conveyor", OK_CONV, {"Mcp-Param-Zone": "A"})
+    if how == "cut":
+        assert r.status == 200 and out == []  # stream ended: nothing unchecked was relayed
+    else:
+        assert r.status == 502 and out["error"]["code"] == -32603
+    assert "set_conveyor" in il.estop_reason
+    up.fail = None
+    r, out = tool_call(port, 21, "set_conveyor", OK_CONV, {"Mcp-Param-Zone": "A"})
+    assert out["result"]["isError"] and len(up.calls()) == 1
+
+
+@pytest.mark.parametrize("how", ["plain", "drop"])
+def test_read_call_without_an_answer_is_audited_not_latched(cell, how):
+    up, il, _, port = cell
+    up.fail = how
+    r, _ = tool_call(port, 22, "read_sensor", {"sensor": "temp"})
+    assert r.status == 502 and not il.estop_latched
+    assert [e["tool"] for e in il.audit.records if e["kind"] == "tool_fault"] == ["read_sensor"]
+
+
+def test_unparseable_tools_list_is_not_relayed_unfiltered(cell):
+    up, *_, port = cell
+    up.fail, up.fail_method = "plain", "tools/list"
+    msg = {"jsonrpc": "2.0", "id": "L", "method": "tools/list", "params": {"_meta": meta()}}
+    r, out = post(port, msg, {"MCP-Protocol-Version": V, "Mcp-Method": "tools/list"})
+    assert r.status == 502 and out["error"]["code"] == -32603
+
+
+def test_refused_connection_is_not_a_fault(cell):
+    up, il, _, port = cell
+    up.srv.shutdown()
+    up.srv.server_close()
+    r, _ = tool_call(port, 23, "set_conveyor", OK_CONV, {"Mcp-Param-Zone": "A"})
+    assert r.status == 502 and not il.estop_latched  # never left the gateway

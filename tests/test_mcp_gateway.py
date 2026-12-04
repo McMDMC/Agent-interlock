@@ -188,3 +188,19 @@ def test_actuator_error_result_latches_estop_but_read_error_does_not():
     g.from_client(call(2, "move_arm", OK_MOVE))
     out = respond(g, 2, {"content": [{"type": "text", "text": "servo fault"}], "isError": True})
     assert g.interlock.estop_latched and "servo fault" in out["result"]["content"][-1]["text"]
+
+
+def test_server_dying_mid_call_latches_estop_and_answers_client(monkeypatch):
+    monkeypatch.setenv("FAKE_MCP_CRASH_ON", "move_arm")
+    g = gw()
+    out = io.BytesIO()
+    code = run_stdio(
+        g, SERVER, stdin=io.BytesIO(call(1, "read_sensor", {"sensor": "light_curtain"})
+                                    + call(2, "move_arm", OK_MOVE)), stdout=out,
+    )  # fmt: skip
+    by_id = {m["id"]: m for m in map(json.loads, out.getvalue().splitlines())}
+    assert code == 3
+    assert by_id[1]["result"]["content"][0]["text"].startswith("EXECUTED read_sensor")
+    err = by_id[2]["error"]
+    assert err["code"] == -32603 and "exited with code 3" in err["message"]
+    assert "move_arm" in g.interlock.estop_reason

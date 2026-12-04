@@ -257,6 +257,13 @@ class Interlock:
             self._sync()
             return self._estop is not None
 
+    @property
+    def estop_reason(self) -> str | None:
+        """Why the E-stop is latched, or None if it is not."""
+        with self._lock:
+            self._sync()
+            return self._estop
+
     def estop(self, source: str, reason: str = "") -> None:
         with self._lock:
             self._latch(estop=f"{reason or 'stop'} (from {source})")

@@ -17,6 +17,9 @@ transport). It changes only two kinds of messages:
   the ADK plugin: the tool's ``trip`` rules run on ``structuredContent``,
   and an ``isError`` result from a tool class in ``estop_on_fault`` latches
   the E-stop. The reason is appended to the result for the model.
+* An allowed call that never gets an answer (the server died, the
+  connection dropped) is treated as a fault too: the command may have
+  reached the drive, so its state is unknown and the cell stops.
 
 The protocol logic here (``McpGateway``) is shared with the Streamable HTTP
 gateway in ``mcp_http.py``.
@@ -46,6 +49,7 @@ from .policy import Policy, PolicyError
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 
 
 def _encode(msg: dict[str, Any]) -> bytes:
@@ -72,6 +76,10 @@ def _blocked(id_: Any, d: Decision) -> bytes:
 
 class ToolReportedError(Exception):
     """An MCP tool returned ``isError: true``. Passed to ``Interlock.fault``."""
+
+
+class OutcomeUnknown(Exception):
+    """An allowed call was sent but no usable answer came back. Passed to ``Interlock.fault``."""
 
 
 def _result_payload(result: dict[str, Any]) -> Any:
@@ -169,6 +177,10 @@ class McpGateway:
             content = result["content"] = []
         content.append({"type": "text", "text": f"agent-interlock: E-stop latched: {reason}"})
 
+    def lost(self, call: ToolCall, why: str) -> str | None:
+        """An allowed call went out and its outcome is unknown. Same handling as a fault."""
+        return self.interlock.fault(call, OutcomeUnknown(why))
+
     # -------------------------------------------------------------- stdio
 
     def _track(self, id_: Any, call: ToolCall | None) -> None:
@@ -200,6 +212,17 @@ class McpGateway:
         elif method == "tools/list" and "id" in msg:
             self._track(msg["id"], None)
         return _encode(msg), None
+
+    def drain(self, why: str) -> list[bytes]:
+        """The server is gone: fault every call still waiting and answer the client for it."""
+        with self._lock:
+            pending, self._pending = self._pending, OrderedDict()
+        replies = []
+        for key, call in pending.items():
+            if call is not None:
+                self.lost(call, why)
+            replies.append(_error(json.loads(key), INTERNAL_ERROR, f"MCP server {why}"))
+        return replies
 
     def from_server(self, line: bytes) -> bytes | None:
         if not line.strip():
@@ -286,4 +309,11 @@ def run_stdio(
     pump.start()
     code = proc.wait()
     pump.join(timeout=5)
+    # Requests the server took but never answered: an actuator command among
+    # them may have run, so it counts as a fault (E-stop for estop_on_fault).
+    for reply in gateway.drain(f"exited with code {code} before answering"):
+        try:
+            to_client(reply)
+        except (BrokenPipeError, ValueError, OSError):
+            break
     return code
