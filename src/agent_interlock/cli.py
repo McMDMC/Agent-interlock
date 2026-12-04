@@ -12,7 +12,7 @@ from . import audit
 from .decision import ToolCall
 from .engine import Interlock
 from .policy import Policy, PolicyError
-from .state import LatchStore
+from .state import open_store
 
 
 def _validate(a: argparse.Namespace) -> int:
@@ -111,24 +111,31 @@ def _mcp_http(a: argparse.Namespace) -> int:
 
 
 def _latch_op(a: argparse.Namespace) -> int:
-    store = LatchStore(a.state)
+    store = open_store(a.state)
     log = audit.AuditLog(a.audit) if a.audit else None
-    if a.cmd == "status":
-        locked, estop = store.load()
-        print(json.dumps({"estop": estop, "locked_out": locked}, indent=2))
-        return 0
-    if a.cmd == "estop":
-        store.update(lambda locked, _: (locked, f"{a.reason or 'stop'} (from {a.source})"))
-        if log:
-            log.event("estop", source=a.source, reason=a.reason)
-    elif a.cmd == "reset":
-        store.update(lambda locked, _: (locked, None))
-        if log:
-            log.event("estop_reset", operator=a.operator)
-    elif a.cmd == "release":
-        store.update(lambda locked, e: ({k: v for k, v in locked.items() if k != a.agent}, e))
-        if log:
-            log.event("release", agent=a.agent, operator=a.operator)
+    try:
+        if a.cmd == "status":
+            locked, estop = store.load()
+            print(json.dumps({"estop": estop, "locked_out": locked}, indent=2))
+            return 0
+        # commit(), not update(): this process exits next, so a write must land or fail loudly.
+        if a.cmd == "estop":
+            store.commit(lambda locked, _: (locked, f"{a.reason or 'stop'} (from {a.source})"))
+            if log:
+                log.event("estop", source=a.source, reason=a.reason)
+        elif a.cmd == "reset":
+            store.commit(lambda locked, _: (locked, None))
+            if log:
+                log.event("estop_reset", operator=a.operator)
+        elif a.cmd == "release":
+            store.commit(lambda locked, e: ({k: v for k, v in locked.items() if k != a.agent}, e))
+            if log:
+                log.event("release", agent=a.agent, operator=a.operator)
+    except Exception as e:  # noqa: BLE001 - report any backend failure as a failed operation
+        print(f"{a.cmd}: FAILED: {e}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
     print(f"{a.cmd}: done")
     return 0
 
@@ -162,7 +169,9 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--policy", required=True)
     m.add_argument("--agent", default="mcp-client", help="agent identity used in the policy")
     m.add_argument("--audit", default="interlock-audit.jsonl")
-    m.add_argument("--state", default=None, help="shared latch file (lockouts, E-stop)")
+    m.add_argument(
+        "--state", default=None, help="shared latches: file path or firestore://coll/doc"
+    )
     m.add_argument("--show-all", action="store_true", help="don't hide tools missing from policy")
     m.add_argument("command", nargs=argparse.REMAINDER)
     m.set_defaults(fn=_mcp_proxy)
@@ -183,7 +192,9 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("--max-body", type=int, default=1 << 20, help="max request body in bytes")
     h.add_argument("--timeout", type=float, default=300.0, help="upstream socket timeout (s)")
     h.add_argument("--audit", default="interlock-audit.jsonl", help="audit file, or - for stdout")
-    h.add_argument("--state", default=None, help="shared latch file (lockouts, E-stop)")
+    h.add_argument(
+        "--state", default=None, help="shared latches: file path or firestore://coll/doc"
+    )
     h.add_argument("--show-all", action="store_true", help="don't hide tools missing from policy")
     h.set_defaults(fn=_mcp_http)
 
@@ -194,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         ("release", "release a locked-out agent"),
     ):
         o = sub.add_parser(name, help=helptext)
-        o.add_argument("--state", required=True)
+        o.add_argument("--state", required=True, help="latch file or firestore://coll/doc")
         o.add_argument("--audit", default=None)
         if name == "estop":
             o.add_argument("--source", default="cli")

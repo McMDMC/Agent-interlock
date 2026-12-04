@@ -186,7 +186,16 @@ get `413`; batches are refused. `Authorization` is passed through and
 `401` / `WWW-Authenticate` relayed, so OAuth flows still work. Earlier
 protocol revisions (`initialize`, `Mcp-Session-Id`, `GET` streams,
 `DELETE`) are relayed with the same gating. `GET /healthz` reports E-stop
-and lockout state. `--audit -` writes the hash chain to stdout as JSON
+and lockout state.
+
+**No answer = fault.** If an allowed call goes out and no valid answer comes
+back (upstream drops the connection, answers `200` with something that is
+not JSON-RPC, a 2026-07-28 event stream ends early, the stdio server exits),
+the result was never checked. The gateway returns `502` / `-32603` instead
+of relaying anything unchecked, and records a `tool_fault`. For classes in
+`estop_on_fault` (`actuate` by default) that latches the E-stop: the command
+may have reached the drive, so its state is unknown. A refused connection is
+not a fault; the request never left. `--audit -` writes the hash chain to stdout as JSON
 lines, which Cloud Logging stores as structured `jsonPayload`.
 
 Tested with the official MCP Python SDK 2.3.0 client and server over real
@@ -198,10 +207,11 @@ HTTP, both in 2026-07-28 mode and in legacy session mode
 ingress container and the MCP server as a sidecar on `127.0.0.1:8081`. The
 server has no route of its own, so every call goes through the interlock.
 The policy is mounted from Secret Manager. Callers authenticate with Cloud
-Run IAM.
+Run IAM. Latches live in Firestore, so the service can scale out and still
+has one E-stop: give the service account `roles/datastore.user`.
 
 ```bash
-docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:0.3.0 .
+docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:0.4.0 .
 gcloud run services replace deploy/cloudrun/service.yaml --region REGION
 ```
 
@@ -216,11 +226,30 @@ Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
 * **Fail safe.** An unreadable state file latches the E-stop. Deleting the
   file does not clear a latched E-stop in a running gateway.
 
+**Across hosts (Firestore).** `--state firestore://latches/cell-1` (or
+`store=open_store("firestore://...")` in Python) puts the latches in one
+Firestore document. Every gateway and Cloud Run instance on that document
+is one E-stop domain. Install with `pip install "agent-interlock[gcp]"`;
+credentials come from ADC, the project from the environment or
+`?project=...&database=...` in the URL.
+
+* `check()` never waits on the network: a background thread reads the
+  document every 0.5 s, so an E-stop reaches other hosts within about that.
+* Writes are Firestore transactions; concurrent latches don't overwrite
+  each other.
+* No successful read for 5 s → the E-stop reads as latched
+  (`state backend unreachable`) until the document is readable again.
+* A lockout or E-stop that can't be written applies locally at once and is
+  retried until it lands. A reset or release that can't be written fails:
+  clearing a stop is never assumed. The CLI only reports `done` once the
+  write committed.
+
 ```bash
 interlock estop   --state latch.json --source light_curtain --reason "beam broken"
 interlock status  --state latch.json
 interlock reset   --state latch.json --operator m.mcmorris
 interlock release --state latch.json --agent planner-01 --operator m.mcmorris
+interlock estop   --state firestore://latches/cell-1 --source plc --reason "door open"
 ```
 
 Policy hot-reload: `Interlock.reload(policy, operator=...)`, or SIGHUP for
@@ -306,16 +335,13 @@ costs one append and one SHA-256.
 * Policy limits in `policies/robot_cell.toml` are illustrative.
 * The audit log is tamper-*evident*, not tamper-*proof*. Ship it off the box
   (Cloud Logging, a WORM bucket) if an attacker could rewrite the whole file.
-* Lockouts and the E-stop are shared through a local file. That covers
-  processes on one host, not replicas on several hosts. Rate windows and
-  violation counters are per process.
+* Lockouts and the E-stop are shared through a local file (one host) or a
+  Firestore document (many hosts; propagation ≈ poll interval, 0.5 s by
+  default). Rate windows and violation counters are per process.
 * Write one audit file per process. Two processes appending to the same
   file would interleave two hash chains.
 * One gateway = one agent identity (`--agent`). Run one gateway per agent
   if they need different rules.
-* On Cloud Run each instance has its own latch file, so the manifest pins
-  `maxScale: 1`. One E-stop domain across instances needs a shared backend
-  (roadmap).
 * Trips run on final `tools/call` results. A result that arrives through
   the tasks extension (`tasks/result`) is not evaluated yet.
 
@@ -326,7 +352,7 @@ costs one append and one SHA-256.
 - [x] Policy hot-reload with policy hash in the audit trail
 - [x] MCP gateway for Streamable HTTP (Cloud Run deployment)
 - [x] Trips and actuator faults on MCP results (stdio + HTTP)
-- [ ] Shared state backend (Firestore / Redis) for multi-host
+- [x] Shared state backend for multi-host (Firestore)
 - [x] Cloud Logging audit sink (`--audit -` → stdout → `jsonPayload`)
 - [ ] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
 - [ ] ROS 2 adapter (gate `/cmd_vel`, action goals)

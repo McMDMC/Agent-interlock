@@ -32,11 +32,13 @@ flowchart TB
     subgraph persist["Persistence"]
         audit["audit.py<br/>AuditLog (SHA-256 chain)"]
         state["state.py<br/>LatchStore (flock + atomic write)"]
+        fstate["state_firestore.py<br/>FirestoreLatchStore (multi-host)"]
     end
 
     toml[("policies/*.toml")]
     auditfile[("audit.jsonl")]
     latch[("latch.json<br/>shared by all processes")]
+    fsdoc[("Firestore document<br/>shared by all hosts")]
     server["Real tool / MCP server / robot"]
 
     ADKAgent --> adk
@@ -56,9 +58,11 @@ flowchart TB
     engine --> decision
     engine --> audit
     engine --> state
+    state -->|firestore://| fstate
     policy -->|load + digest| toml
     audit --> auditfile
     state --> latch
+    fstate -->|poll 0.5 s · transactions| fsdoc
 
     gw -->|only if allowed| server
     http -->|only if allowed| server
@@ -195,7 +199,8 @@ sequenceDiagram
 | `src/agent_interlock/policy.py` | TOML → compiled, validated `Policy` (fails at load, never at call time) |
 | `src/agent_interlock/decision.py` | `ToolCall`, `Decision`, `Verdict` value types |
 | `src/agent_interlock/audit.py` | Hash-chained JSONL audit log, `verify()` |
-| `src/agent_interlock/state.py` | `LatchStore`: persistent, cross-process lockouts and E-stop |
+| `src/agent_interlock/state.py` | `LatchStore`: persistent, cross-process lockouts and E-stop; `open_store()` picks file or `firestore://` |
+| `src/agent_interlock/state_firestore.py` | `FirestoreLatchStore`: latches shared across hosts, background poll, fail safe when unreachable |
 | `src/agent_interlock/mcp_gateway.py` | MCP protocol logic + stdio proxy: gates `tools/call`, filters `tools/list`, trips on results |
 | `src/agent_interlock/mcp_http.py` | Streamable HTTP reverse proxy: header/body validation, JSON + SSE relay |
 | `src/agent_interlock/adapters/adk.py` | Google ADK plugin and callback |

@@ -389,3 +389,22 @@ def test_deleting_state_file_does_not_clear_estop(tmp_path):
     il.estop(source="plc")
     state.unlink()
     assert move(il).verdict is Verdict.LOCKOUT
+
+
+def test_unknown_state_scheme_is_rejected_not_a_file(tmp_path, monkeypatch):
+    from agent_interlock.state import open_store
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="unknown latch state backend"):
+        open_store("firestor://latches/cell-1")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_only_new_latches_may_be_deferred():
+    from agent_interlock.state_firestore import _tightens
+
+    assert _tightens(({}, None), ({}, "stop"))
+    assert _tightens(({}, None), ({"a": "x"}, None))
+    assert not _tightens(({}, "stop"), ({}, None))  # reset
+    assert not _tightens(({"a": "x"}, None), ({}, None))  # release
+    assert not _tightens(({}, "stop"), ({}, "stop"))  # nothing new

@@ -24,7 +24,7 @@ from typing import Any
 from .audit import AuditLog
 from .decision import Decision, ToolCall, Verdict
 from .policy import Policy
-from .state import LatchStore
+from .state import open_store
 
 Approver = Callable[[ToolCall], bool]
 _KEEP = object()
@@ -38,6 +38,7 @@ class Interlock:
         approver: Approver | None = None,
         clock: Callable[[], float] = time.monotonic,
         state_path: str | Path | None = None,
+        store: Any = None,
     ) -> None:
         self.policy = policy
         self.audit = audit if audit is not None else AuditLog()
@@ -46,7 +47,8 @@ class Interlock:
         self._lock = threading.Lock()
         self._calls: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._violations: dict[str, deque[float]] = defaultdict(deque)
-        self._store = LatchStore(state_path) if state_path else None
+        # Shared latches: a JSON file (one host) or firestore://... (many hosts).
+        self._store = store or (open_store(state_path) if state_path else None)
         self._locked_out: dict[str, str] = {}  # agent -> reason
         self._estop: str | None = None
         if self._store:

@@ -1,0 +1,40 @@
+# Changelog
+
+## 0.4.0
+
+- **Shared latches across hosts:** `--state firestore://collection/doc`
+  (extra `agent-interlock[gcp]`). Background poll keeps `check()` off the
+  network; writes are transactions; no read for 5 s reads as E-stop; a latch
+  that can't be written applies locally and is retried, a reset or release
+  that can't be written fails. Cloud Run manifest scales out again.
+- **No answer = fault** in both MCP gateways: an allowed call whose result
+  never arrives (connection drop, non-JSON-RPC `200`, early end of a
+  2026-07-28 event stream, stdio server exit) goes through
+  `Interlock.fault`; for `estop_on_fault` classes the E-stop latches. HTTP
+  returns `502` instead of relaying anything unchecked, so an unparseable
+  `tools/list` can't skip filtering. stdio answers pending requests with
+  `-32603` instead of leaving the client hanging.
+- Schema refetches for `Mcp-Param-*` checks are throttled (one per 5 s).
+- `Interlock(store=...)`, `Interlock.estop_reason`, `state.open_store()`;
+  unknown `scheme://` state specs are rejected instead of becoming files.
+- CI job against the official Firestore emulator.
+
+## 0.3.0
+
+- Streamable HTTP MCP gateway (`interlock mcp-http`) with mirrored-header
+  validation (spec 2026-07-28), Origin and body-size guards, JSON + SSE relay.
+- Trips and actuator faults evaluated on MCP results (stdio + HTTP).
+- Cloud Run deployment (gateway + MCP server sidecar), Dockerfile.
+- `--audit -`: hash-chained audit as JSON lines on stdout (Cloud Logging).
+
+## 0.2.0
+
+- stdio MCP gateway (`interlock mcp-proxy`), persistent shared latches
+  (JSON file + flock), policy hot-reload with policy hash in the audit log.
+- ADK plugin: trips on tool results, E-stop on actuator faults.
+
+## 0.1.0
+
+- Policy engine: ALLOW / DENY / HOLD / LOCKOUT, lockout/tagout, latched
+  E-stop, keep-out zones, rate limits, approvals, hash-chained audit log,
+  Google ADK adapter, `guarded` decorator, CLI.
