@@ -110,6 +110,27 @@ Per-agent alternative (gate only, no trips/faults):
 For a full runnable example, see `examples/adk_robot_agent.py` (needs `pip install -e ".[adk]"`
 and a Gemini API key or Vertex AI). `CELL_LIGHT_CURTAIN=breached` simulates a broken beam.
 
+### Spend ceiling for ADK (tested against google-adk 2.16.0)
+
+A cost budget works like a fuse. It trips once per session, and every charge and refusal goes into the same hash-chained audit trail as the tool decisions.
+
+```python
+from google.adk.agents import RunConfig
+from agent_interlock.budget import Budget, Price, PriceTable
+from agent_interlock.adapters.adk_budget import BudgetPlugin
+
+prices = PriceTable({"gemini-2.5-flash": Price(input=0.30, output=2.50, cached_input=0.03)})  # EUR / 1M tokens
+budget = Budget(max_eur=0.50, prices=prices, audit=il.audit)  # same chain as the interlock
+app = App(name="cell", root_agent=agent, plugins=[InterlockPlugin(il), BudgetPlugin(budget)])
+# keep ADK's own call limit as a second, independent stop
+runner.run_async(..., run_config=RunConfig(max_llm_calls=50))
+```
+
+- **Fails closed.** A model that isn't in the price table is refused before it is called, unless you set an explicit `default=` price. A response without usage numbers trips the session.
+- **One scope per root session.** `AgentTool` sub-agents inherit it through session state, so their spend counts against the same ceiling. `AgentTool(include_plugins=False)` runs without the plugin, so don't use it under a budget.
+- **Overshoot is at most one call.** The check runs before a call and the charge after it. The `budget_exceeded` record holds the exact `spent_eur`, `max_eur` and `scope`.
+- Streamed partial chunks are skipped, so nothing is counted twice. Prices are yours to keep current: check your provider's price list.
+
 ### MCP gateway (any MCP server, any language)
 
 `interlock mcp-proxy` sits between an MCP client and a stdio MCP server
