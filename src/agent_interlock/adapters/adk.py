@@ -1,4 +1,4 @@
-"""Google ADK integration (checked against google-adk 2.14.0).
+"""Google ADK integration (checked against google-adk 2.16.0).
 
 Two ways in:
 
@@ -11,6 +11,19 @@ Two ways in:
 Before the call (``before_tool_callback``): ADK skips the real tool when the
 callback returns a dict and hands that dict to the model as the tool result,
 so the model sees why it was stopped and can re-plan.
+
+HOLD (``require_approval = true``) uses ADK's own tool confirmation when the
+Interlock has no ``approver``: the callback calls
+``tool_context.request_confirmation()``, ADK pauses the run and emits an
+``adk_request_confirmation`` call to the client (Dev UI, your app). When the
+answer comes back, ADK re-runs the same call and the interlock evaluates it
+again in full before applying the answer, so an E-stop or lockout latched in
+the meantime still wins. Who answered comes from the confirmation payload
+(``{"operator": "..."}``), falling back to ``user:<session user_id>``, and is
+written to the audit trail. The digest of the held arguments is kept in
+session state under ``interlock:held:<function_call_id>``; an answer is only
+applied to a call with exactly those arguments, and only once. With an ``approver`` set, that
+approver decides instead, as before.
 
 After the call, the plugin closes the loop the way a safety circuit does:
 
@@ -30,10 +43,12 @@ blocked call's reason dict ("no sensor value") would trip the E-stop.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import OrderedDict
 from typing import Any
 
-from ..decision import Decision, ToolCall
+from ..decision import Approval, Decision, ToolCall, Verdict
 from ..engine import Interlock
 
 _MAX_PENDING = 10_000  # calls cancelled mid-run never reach after/error; bound the map
@@ -53,9 +68,93 @@ def _call(tool: Any, args: dict[str, Any], ctx: Any) -> ToolCall:
     return ToolCall(agent, tool.name, dict(args))
 
 
+_HELD = "interlock:held:"  # session-state key prefix: function_call_id -> args digest
+
+
+def _digest(args: dict[str, Any]) -> str:
+    blob = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def _operator(ctx: Any, conf: Any) -> str | None:
+    """Who answered. Convention: payload {"operator": "..."}; else the session's user."""
+    payload = conf.payload if isinstance(conf.payload, dict) else {}
+    name = payload.get("operator")
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:128]
+    user = getattr(ctx, "user_id", None)
+    return f"user:{user}" if user else None  # None -> logged as "unidentified"
+
+
+_DISCARDED = object()  # an answer came back but may not be applied to this call
+
+
+def _approval(interlock: Interlock, call: ToolCall, ctx: Any) -> Any:
+    """The human's answer for this exact call: an Approval, None, or _DISCARDED.
+
+    The answer only counts if the arguments are the ones that were held when
+    approval was requested, and only once. Anything else (no record of the
+    request, different arguments) discards it, so the call can't run on an
+    approval that was given for something else.
+    """
+    conf = getattr(ctx, "tool_confirmation", None)
+    if conf is None:
+        return None
+    state = getattr(ctx, "state", None)
+    key = _HELD + str(getattr(ctx, "function_call_id", "") or "")
+    held = state.get(key) if state is not None else None
+    if state is not None and held is not None:
+        state[key] = None  # one answer, one use
+    if held != _digest(call.args):
+        interlock.audit.event(
+            "approval_discarded",
+            agent=call.agent,
+            tool=call.tool,
+            args=call.args,
+            reason="no matching hold" if held is None else "arguments changed since hold",
+        )
+        return _DISCARDED
+    return Approval(approved=bool(conf.confirmed), operator=_operator(ctx, conf))
+
+
+def _ask(ctx: Any, d: Decision) -> bool:
+    """Pause the call with ADK's own tool confirmation. False if ADK can't here."""
+    request = getattr(ctx, "request_confirmation", None)
+    state = getattr(ctx, "state", None)
+    call_id = getattr(ctx, "function_call_id", None)
+    if not callable(request) or state is None or not call_id:
+        return False
+    try:
+        request(
+            hint=(
+                f"Operator approval required for {d.call.tool!r}: {d.reason}. "
+                'Answer confirmed=true/false; put your name in payload {"operator": "..."}.'
+            ),
+            payload={"operator": None, "tool": d.call.tool, "args": d.call.args},
+        )
+    except ValueError:
+        return False  # not a tool-call context
+    state[_HELD + call_id] = _digest(d.call.args)
+    return True
+
+
 def _gate(interlock: Interlock, tool: Any, args: dict[str, Any], ctx: Any) -> dict | None:
-    d = interlock.check(_call(tool, args, ctx))
-    return None if d.allowed else _blocked_result(d)
+    call = _call(tool, args, ctx)
+    answer = _approval(interlock, call, ctx)
+    d = interlock.check(call, approval=None if answer is _DISCARDED else answer)
+    if d.allowed:
+        return None
+    if d.verdict is Verdict.HOLD and answer is _DISCARDED:
+        # ADK does not ask again for a call that is being resumed. Block it and
+        # let the model issue the call anew, which starts a fresh approval.
+        return {
+            **_blocked_result(d),
+            "reason": "approval discarded: no matching hold for these arguments; "
+            "call the tool again to request a new approval",
+        }
+    if d.verdict is Verdict.HOLD and _ask(ctx, d):
+        return {"status": "awaiting_operator_approval", "rule": d.rule, "reason": d.reason}
+    return _blocked_result(d)
 
 
 def before_tool_callback(interlock: Interlock):

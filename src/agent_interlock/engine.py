@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .audit import AuditLog
-from .decision import Decision, ToolCall, Verdict
+from .decision import Approval, Decision, ToolCall, Verdict
 from .policy import Policy
 from .state import open_store
 
@@ -67,7 +67,16 @@ class Interlock:
 
     # ------------------------------------------------------------------ check
 
-    def check(self, call: ToolCall) -> Decision:
+    def check(self, call: ToolCall, approval: Approval | None = None) -> Decision:
+        """Decide one call.
+
+        ``approval`` is a human's answer collected by the caller, for example
+        through ADK's tool confirmation. The call is evaluated in full again
+        first, so an approval never overrides a lockout, an E-stop or a policy
+        violation that appeared while the human was deciding; it only resolves
+        a HOLD. Without ``approval``, a HOLD goes to the configured approver,
+        if there is one.
+        """
         t0 = time.perf_counter()
         with self._lock:
             self._sync()
@@ -77,7 +86,16 @@ class Interlock:
             if verdict is Verdict.DENY and enforced:
                 self._record_violation(call.agent, reason)
         latency_us = (time.perf_counter() - t0) * 1e6
-        if verdict is Verdict.HOLD and self.approver is not None:
+        operator: str | None = None
+        if verdict is Verdict.HOLD and approval is not None:
+            operator = approval.operator or "unidentified"
+            if approval.approved:
+                verdict, rule, reason = Verdict.ALLOW, "approval", f"approved by {operator}"
+            else:
+                # A human said no. That holds in observe mode too.
+                verdict, rule, reason = Verdict.DENY, "approval", f"rejected by {operator}"
+                enforced = True
+        elif verdict is Verdict.HOLD and self.approver is not None:
             # Approver runs outside the lock: it may block on a human.
             if self.approver(call):
                 verdict, rule, reason = Verdict.ALLOW, "approval", "approved by operator"
@@ -92,6 +110,7 @@ class Interlock:
             rule=rule,
             enforced=enforced,
             latency_us=latency_us,
+            operator=operator,
         )
         self.audit.decision(d)
         return d
