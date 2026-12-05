@@ -22,6 +22,7 @@ import os
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -89,6 +90,11 @@ class LatchStore:
             self._sig = self._stat()
             return locked, estop
 
+    commit = update  # the file store never defers a write
+
+    def close(self) -> None:
+        pass
+
     @contextlib.contextmanager
     def _exclusive(self) -> Iterator[None]:
         if fcntl is None:
@@ -101,3 +107,27 @@ class LatchStore:
                 yield
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def open_store(spec: str | Path) -> Any:
+    """``path/to/latch.json`` -> LatchStore; ``firestore://coll/doc[?project=..&database=..]``
+    -> FirestoreLatchStore (needs ``agent-interlock[gcp]``)."""
+    text = str(spec)
+    if "://" in text and not text.startswith("firestore://"):
+        # A typo such as "firestor://..." must not silently become a local file.
+        raise ValueError(f"unknown latch state backend: {text.split('://')[0]!r}")
+    if not text.startswith("firestore://"):
+        return LatchStore(spec)
+    from urllib.parse import parse_qs, urlsplit
+
+    from .state_firestore import FirestoreLatchStore
+
+    u = urlsplit(text)
+    doc = f"{u.netloc}{u.path}".strip("/")
+    if doc.count("/") % 2 != 1:
+        raise ValueError(f"firestore state needs collection/document, got {doc!r}")
+    q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+    from google.cloud import firestore
+
+    client = firestore.Client(project=q.get("project"), database=q.get("database"))
+    return FirestoreLatchStore(doc, client=client)
