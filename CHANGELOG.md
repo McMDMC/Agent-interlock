@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+- **HOLD through ADK's own tool confirmation.** With no `approver` set,
+  `InterlockPlugin` answers a HOLD with `tool_context.request_confirmation()`:
+  ADK pauses the run and the client (Dev UI, your app) gets an
+  `adk_request_confirmation` call. On resume the call is evaluated in full
+  again before the answer is applied, so a lockout or violation that
+  appeared while waiting still wins.
+- **Who approved is in the audit trail.** Convention: the client sends
+  `payload: {"operator": "..."}`; without it the session user is logged as
+  `user:<user_id>`. `Decision.operator` and the audit record's `operator`
+  field carry it. New `Approval` type and `Interlock.check(call, approval=)`
+  for any caller that collects approvals itself.
+- **Approval bound to the held arguments.** The plugin stores a digest of the
+  held arguments in session state (`interlock:held:<function_call_id>`). An
+  answer is applied once, and only to a call with the same arguments;
+  otherwise it is discarded (`approval_discarded` audit event) and the call
+  is blocked with a message telling the model to call again.
+- Requires `google-adk>=2.16` for the `adk` extra (tested on 2.16.0).
+
 ## 0.4.0
 
 - **Shared latches across hosts:** `--state firestore://collection/doc`

@@ -22,6 +22,18 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class Approval:
+    """A human's answer to a HOLD, collected outside the engine (e.g. by ADK).
+
+    ``operator`` is who answered. None means the client did not say; the
+    decision is still recorded, with the operator logged as unidentified.
+    """
+
+    approved: bool
+    operator: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Decision:
     verdict: Verdict
     reason: str
@@ -29,6 +41,7 @@ class Decision:
     rule: str = ""  # which check produced the verdict, e.g. "param:speed"
     enforced: bool = True  # False in observe mode: logged but not blocked
     latency_us: float = 0.0
+    operator: str | None = None  # set when a human answered a HOLD
 
     @property
     def allowed(self) -> bool:

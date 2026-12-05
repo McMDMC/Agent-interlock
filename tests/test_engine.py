@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from agent_interlock import (
+    Approval,
     AuditLog,
     Interlock,
     InterlockBlocked,
@@ -408,3 +409,28 @@ def test_only_new_latches_may_be_deferred():
     assert not _tightens(({}, "stop"), ({}, None))  # reset
     assert not _tightens(({"a": "x"}, None), ({}, None))  # release
     assert not _tightens(({}, "stop"), ({}, "stop"))  # nothing new
+
+
+# --- approval collected outside the engine (e.g. ADK tool confirmation) -------
+
+
+def test_external_approval_resolves_hold_and_names_operator():
+    il = Interlock.from_file(CELL, approver=lambda c: False)  # external answer wins
+    d = il.check(ToolCall("a1", "load_program", {"name": "pick_v2"}), Approval(True, "lead"))
+    assert d.verdict is Verdict.ALLOW and d.operator == "lead"
+    assert il.audit.records[-1]["operator"] == "lead"
+
+
+def test_external_rejection_and_unnamed_operator():
+    il = Interlock.from_file(CELL)
+    d = il.check(ToolCall("a1", "load_program", {"name": "pick_v2"}), Approval(False))
+    assert d.verdict is Verdict.DENY and d.reason == "rejected by unidentified"
+
+
+def test_approval_never_overrides_a_violation():
+    il = Interlock.from_file(CELL)
+    bad = ToolCall("a1", "load_program", {"name": "x; rm -rf /"})
+    assert il.check(bad, Approval(True, "lead")).verdict is Verdict.DENY
+    il.lockout("a1", operator="safety")
+    ok = ToolCall("a1", "load_program", {"name": "pick_v2"})
+    assert il.check(ok, Approval(True, "lead")).verdict is Verdict.LOCKOUT
