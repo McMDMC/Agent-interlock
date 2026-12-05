@@ -144,3 +144,45 @@ async def test_changed_arguments_discard_the_approval():
     assert results[-1]["status"] == "blocked_by_interlock"  # ...so it is blocked, not left hanging
     assert "call the tool again" in results[-1]["reason"]
     assert any(r["kind"] == "approval_discarded" for r in il.audit.records)
+
+
+class TwoCallLlm(BaseLlm):
+    """One turn, two calls to the same tool with different arguments."""
+
+    async def generate_content_async(self, llm_request, stream=False):
+        last = (llm_request.contents or [])[-1]
+        if any(p.function_response for p in last.parts or []):
+            parts = [types.Part(text="done")]
+        else:
+            parts = [
+                types.Part(function_call=types.FunctionCall(name="load_program", args={"name": n}))
+                for n in ("weld_v2", "paint_v9")
+            ]
+        yield LlmResponse(content=types.Content(role="model", parts=parts))
+
+
+async def test_parallel_calls_to_one_tool_are_held_and_answered_separately():
+    il = Interlock.from_file(CELL)
+    cell = Cell(il)
+    cell.runner.app.root_agent.model = TwoCallLlm(model="s")
+    requests, _ = await cell.start()
+    assert len(requests) == 2 and cell.loaded == []
+
+    def held_name(req):
+        return req.args["originalFunctionCall"]["args"]["name"]
+
+    by_name = {held_name(r): r for r in requests}
+    answers = [
+        types.Part(
+            function_response=types.FunctionResponse(
+                id=by_name[name].id,
+                name=CONFIRM,
+                response={"confirmed": ok, "payload": {"operator": "lead"}},
+            )
+        )
+        for name, ok in (("weld_v2", True), ("paint_v9", False))
+    ]
+    await cell._run(types.Content(role="user", parts=answers))
+    assert cell.loaded == ["weld_v2"]
+    final = {r["args"]["name"]: r["verdict"] for r in _decisions(il)[-2:]}
+    assert final == {"weld_v2": "allow", "paint_v9": "deny"}
