@@ -26,6 +26,9 @@ Security defaults: listens on 127.0.0.1; a request with an ``Origin`` header
 that is not allow-listed gets ``403`` (DNS-rebinding guard, required by the
 spec); request bodies are capped. Authentication is passed through: the
 gateway forwards ``Authorization`` and relays ``401`` / ``WWW-Authenticate``.
+With ``upstream_auth`` (``--upstream-id-token``) the gateway also proves its
+own identity to the upstream, e.g. a Cloud Run ID token in
+``X-Serverless-Authorization`` (see ``idtoken.py``).
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -276,6 +279,7 @@ class HttpGateway:
         allowed_origins: Iterable[str] = (),
         max_body: int = 1 << 20,
         timeout: float = 300.0,
+        upstream_auth: Callable[[], dict[str, str]] | None = None,
     ) -> None:
         u = urlsplit(upstream)
         if u.scheme not in ("http", "https") or not u.hostname:
@@ -286,6 +290,7 @@ class HttpGateway:
         self.allowed_origins = frozenset(allowed_origins)
         self.max_body = max_body
         self.timeout = timeout
+        self.upstream_auth = upstream_auth  # e.g. IdTokenSource.headers
         self._lock = threading.Lock()
         self._schemas: dict[str, dict[tuple[str, ...], str]] = {}  # tool -> x-mcp-header map
         self._fetched_at = float("-inf")
@@ -302,6 +307,18 @@ class HttpGateway:
                 u.hostname, u.port, timeout=timeout, context=ssl.create_default_context()
             )
         return http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
+
+    def authorize(self, headers: dict[str, str]) -> dict[str, str]:
+        """Add the gateway's own upstream credentials, replacing client copies of those headers.
+
+        Raises ``OSError`` if none can be obtained; call before connecting so
+        a failure means nothing was sent.
+        """
+        if self.upstream_auth is None:
+            return headers
+        extra = self.upstream_auth()
+        names = {k.lower() for k in extra}
+        return {**{k: v for k, v in headers.items() if k.lower() not in names}, **extra}
 
     @property
     def upstream_target(self) -> str:
@@ -341,13 +358,14 @@ class HttpGateway:
             body = {"jsonrpc": "2.0", "id": f"agent-interlock-schema-{page}", "method": _LIST}
             if params:
                 body["params"] = params
+            send = self.authorize({**headers, "Mcp-Method": _LIST})
             conn = self.connect(self.timeout)
             try:
                 conn.request(
                     "POST",
                     self.upstream_target,
                     body=_dumps(body).encode(),
-                    headers={**headers, "Mcp-Method": _LIST},
+                    headers=send,
                 )
                 resp = conn.getresponse()
                 result = _read_response(resp, body["id"])
@@ -606,6 +624,7 @@ class _Handler(BaseHTTPRequestHandler):
         sent = False
         try:
             try:
+                headers = self.gw.authorize(headers)  # no token: nothing is sent
                 conn.connect()  # a refused connection means the request never left
                 sent = True
                 conn.request(verb, self.gw.upstream_target, body=body, headers=headers)

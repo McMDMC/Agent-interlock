@@ -19,6 +19,7 @@ flowchart TB
         adk["adapters/adk.py<br/>InterlockPlugin<br/>before / after / on_error"]
         gw["mcp_gateway.py<br/>McpGateway + run_stdio"]
         http["mcp_http.py<br/>HttpGateway (Streamable HTTP)"]
+        idtoken["idtoken.py<br/>Cloud Run ID token (optional)"]
         guard["guard.py<br/>@guarded"]
         cli["cli.py<br/>interlock ..."]
     end
@@ -46,6 +47,8 @@ flowchart TB
     MCPClient -->|stdio JSON-RPC| gw
     MCPClient -->|HTTP POST / SSE| http
     http -->|shared protocol logic| gw
+    http -->|--upstream-id-token| idtoken
+    idtoken -->|identity?audience=| metadata[("metadata server")]
     PyCode --> guard
     Operator --> cli
 
@@ -208,6 +211,7 @@ sequenceDiagram
 | `src/agent_interlock/state_firestore.py` | `FirestoreLatchStore`: latches shared across hosts, background poll, fail safe when unreachable |
 | `src/agent_interlock/mcp_gateway.py` | MCP protocol logic + stdio proxy: gates `tools/call`, filters `tools/list`, trips on results |
 | `src/agent_interlock/mcp_http.py` | Streamable HTTP reverse proxy: header/body validation, JSON + SSE relay |
+| `src/agent_interlock/idtoken.py` | Google-signed ID token from the metadata server, cached, sent as `X-Serverless-Authorization` |
 | `src/agent_interlock/adapters/adk.py` | Google ADK plugin and callback |
 | `src/agent_interlock/guard.py` | `@guarded` decorator for any Python callable |
 | `src/agent_interlock/cli.py` | `interlock` command |
