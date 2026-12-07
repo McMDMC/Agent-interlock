@@ -66,7 +66,7 @@ flowchart TB
     retention -->|verify chain, read| auditfile
     retention -->|read-only / Object Lock| archive[("archive<br/>WORM / S3 Object Lock")]
     state --> latch
-    fstate -->|poll 0.5 s · transactions| fsdoc
+    fstate -->|poll 0.5 s · per-field writes| fsdoc
 
     gw -->|only if allowed| server
     http -->|only if allowed| server

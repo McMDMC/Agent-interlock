@@ -13,8 +13,9 @@ How it stays fast and fail safe:
   document every ``poll_s`` (default 0.5 s) and ``refresh()`` hands the
   engine the cached result. Propagation delay between hosts is at most
   ``poll_s`` plus one read.
-* Writes are Firestore transactions (read-modify-write with retry), so two
-  instances latching at once do not overwrite each other.
+* Each latch is its own field (``locked_out.<agent>``, ``estop``), written
+  without a transaction, so instances latching at once neither overwrite
+  nor block each other.
 * If no read has succeeded for ``max_stale_s`` (default 5 s), ``refresh()``
   tries one read itself (Cloud Run may have throttled the poller's CPU
   between requests). If that fails too, the E-stop reads as latched
@@ -152,22 +153,43 @@ class FirestoreLatchStore:
     # --------------------------------------------------------------- writes
 
     def _transact(self, fns: list[Apply]) -> None:
+        """Apply ``fns`` to the current document with per-field writes, no transaction.
+
+        Every latch owns one field (``locked_out.<agent>``, ``estop``). A
+        read-modify-write transaction on the whole document makes hosts that
+        latch at the same time block each other (Firestore server SDKs lock
+        pessimistically; the losers abort on lock timeout). Field writes
+        don't conflict: two lockouts both land, a lockout and an E-stop both
+        land. The diff is taken against a fresh read, so a reset or release
+        is written even if this host's cached view is behind.
+        """
         from google.cloud import firestore
+        from google.cloud.firestore_v1.field_path import FieldPath
 
-        @firestore.transactional
-        def run(tx: Any) -> Latches:
-            snap = self._ref.get(transaction=tx, retry=None, timeout=self.timeout_s)
-            locked, estop = _parse(snap.to_dict() if snap.exists else None)
-            if estop == UNREADABLE:
-                locked = {}
-            for fn in fns:
-                locked, estop = fn(dict(locked), estop)
-            tx.set(self._ref, {"locked_out": locked, "estop": estop, "updated": time.time()})
-            return locked, estop
-
-        result = run(self._client.transaction())
+        snap = self._ref.get(retry=None, timeout=self.timeout_s)
+        before = _parse(snap.to_dict() if snap.exists else None)
+        locked, estop = before
+        if estop == UNREADABLE:
+            locked = {}
+        for fn in fns:
+            locked, estop = fn(dict(locked), estop)
+        now = time.time()
+        if not snap.exists or before[1] == UNREADABLE:
+            # merge=True: two hosts creating the document at once both keep their keys.
+            doc = {"locked_out": locked, "estop": estop, "updated": now}
+            self._ref.set(doc, merge=not snap.exists, retry=None, timeout=self.timeout_s)
+        else:
+            changes: dict[str, Any] = {"updated": now}
+            for agent, why in locked.items():
+                if before[0].get(agent) != why:
+                    changes[FieldPath("locked_out", agent).to_api_repr()] = why
+            for agent in before[0].keys() - locked.keys():
+                changes[FieldPath("locked_out", agent).to_api_repr()] = firestore.DELETE_FIELD
+            if estop != before[1]:
+                changes["estop"] = estop
+            self._ref.update(changes, retry=None, timeout=self.timeout_s)
         with self._lock:
-            self._remote = result
+            self._remote = (locked, estop)
             self._last_ok = self._clock()
 
     def commit(self, fn: Apply) -> Latches:

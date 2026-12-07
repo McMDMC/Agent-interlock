@@ -17,6 +17,12 @@
   Straight segment from current pose and from an in-flight target against
   inflated keep-out boxes; fails closed on missing or stale pose.
 - Optional extra `s3` (boto3).
+- **Fix (Firestore latches):** concurrent lockouts from several hosts could
+  fall back to the local retry queue and reach other hosts only on the next
+  poll. Cause: read-modify-write transactions on one document block each
+  other (pessimistic locks, 2 s lock timeout). Each latch is now written as
+  its own field without a transaction; 0 of 80 concurrent writes deferred
+  in the contention test, down from 55.
 
 ## 0.5.0
 

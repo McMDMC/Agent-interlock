@@ -264,8 +264,8 @@ credentials come from ADC, the project from the environment or
 
 * `check()` never waits on the network: a background thread reads the
   document every 0.5 s, so an E-stop reaches other hosts within about that.
-* Writes are Firestore transactions; concurrent latches don't overwrite
-  each other.
+* Each latch is its own field, written without a transaction: hosts that
+  latch at the same moment neither overwrite nor block each other.
 * No successful read for 5 s → the E-stop reads as latched
   (`state backend unreachable`) until the document is readable again.
 * A lockout or E-stop that can't be written applies locally at once and is
