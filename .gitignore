@@ -9,3 +9,4 @@ build/
 audit.jsonl
 cell-latch.json
 cell-latch.json.lock
+interlock-audit.jsonl

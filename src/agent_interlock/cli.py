@@ -106,7 +106,6 @@ def _mcp_http(a: argparse.Namespace) -> int:
 
     listen = a.listen or (f"0.0.0.0:{os.environ['PORT']}" if "PORT" in os.environ else None)
     host, _, port = (listen or "127.0.0.1:8080").rpartition(":")
-    log = _audit_log(a.audit)
     auth = None
     if a.upstream_id_token or a.upstream_audience:
         from .idtoken import IdTokenSource, audience_for
@@ -114,6 +113,7 @@ def _mcp_http(a: argparse.Namespace) -> int:
         if not a.upstream.startswith("https://"):
             raise SystemExit("--upstream-id-token needs an https:// upstream (bearer token)")
         auth = IdTokenSource(a.upstream_audience or audience_for(a.upstream)).headers
+    log = _audit_log(a.audit)
     il = Interlock(Policy.from_file(a.policy), audit=log, state_path=a.state)
     gw = HttpGateway(
         McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all),
