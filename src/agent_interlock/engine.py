@@ -21,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ._version import __version__
 from .audit import AuditLog
 from .decision import Approval, Decision, ToolCall, Verdict
 from .policy import Policy
@@ -53,10 +54,14 @@ class Interlock:
         self._estop: str | None = None
         if self._store:
             self._locked_out, self._estop = self._store.load()
+        # The first record says which code and which policy made the decisions that follow.
         self.audit.event(
             "start",
+            version=__version__,
             policy=policy.digest,
             mode=policy.mode,
+            operator_ids="hmac-sha256" if self.audit.pseudonymous else "plain",
+            operator_key=self.audit.key_fingerprint,
             locked_out=sorted(self._locked_out),
             estop=self._estop,
         )
@@ -88,7 +93,7 @@ class Interlock:
         latency_us = (time.perf_counter() - t0) * 1e6
         operator: str | None = None
         if verdict is Verdict.HOLD and approval is not None:
-            operator = approval.operator or "unidentified"
+            operator = self.audit.operator_id(approval.operator or "unidentified")
             if approval.approved:
                 verdict, rule, reason = Verdict.ALLOW, "approval", f"approved by {operator}"
             else:
@@ -256,6 +261,7 @@ class Interlock:
 
     def lockout(self, agent: str, operator: str, reason: str = "manual") -> None:
         with self._lock:
+            operator = self.audit.operator_id(operator)  # the latch reason must not leak the name
             self._latch(lock=(agent, f"{reason} (by {operator})"))
             self.audit.event("lockout", agent=agent, operator=operator, reason=reason)
 

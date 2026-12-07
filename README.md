@@ -119,7 +119,9 @@ from google.adk.agents import RunConfig
 from agent_interlock.budget import Budget, Price, PriceTable
 from agent_interlock.adapters.adk_budget import BudgetPlugin
 
-prices = PriceTable({"gemini-2.5-flash": Price(input=0.30, output=2.50, cached_input=0.03)})  # EUR / 1M tokens
+prices = PriceTable(
+    {"gemini-2.5-flash": Price(input=0.30, output=2.50, cached_input=0.03)}
+)  # EUR / 1M tokens
 budget = Budget(max_eur=0.50, prices=prices, audit=il.audit)  # same chain as the interlock
 app = App(name="cell", root_agent=agent, plugins=[InterlockPlugin(il), BudgetPlugin(budget)])
 # keep ADK's own call limit as a second, independent stop
