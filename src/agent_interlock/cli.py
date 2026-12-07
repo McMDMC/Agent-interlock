@@ -38,6 +38,8 @@ def _validate(a: argparse.Namespace) -> int:
             flags.append(f"rate {t.rate.max_calls}/{t.rate.per_s:g}s")
         if t.keepout:
             flags.append(f"{len(t.keepout)} keep-out")
+        if t.path:
+            flags.append(f"path check ({t.path.motion}, +{t.path.margin:g} m)")
         print(f"  {t.name:24} {', '.join(flags)}")
     return 0
 
