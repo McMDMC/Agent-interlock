@@ -15,6 +15,14 @@ from .policy import Policy, PolicyError
 from .state import open_store
 
 
+def _audit_log(target: str) -> audit.AuditLog:
+    """``-`` = stdout. Operator ids are pseudonymised if INTERLOCK_OPERATOR_KEY_FILE is set."""
+    key = audit.operator_key_from_env()
+    if target == "-":
+        return audit.AuditLog(stream=sys.stdout, operator_key=key)
+    return audit.AuditLog(target, operator_key=key)
+
+
 def _validate(a: argparse.Namespace) -> int:
     try:
         p = Policy.from_file(a.policy)
@@ -30,6 +38,8 @@ def _validate(a: argparse.Namespace) -> int:
             flags.append(f"rate {t.rate.max_calls}/{t.rate.per_s:g}s")
         if t.keepout:
             flags.append(f"{len(t.keepout)} keep-out")
+        if t.path:
+            flags.append(f"path check ({t.path.motion}, +{t.path.margin:g} m)")
         print(f"  {t.name:24} {', '.join(flags)}")
     return 0
 
@@ -81,7 +91,7 @@ def _mcp_proxy(a: argparse.Namespace) -> int:
         return 2
     il = Interlock(
         Policy.from_file(a.policy),
-        audit=audit.AuditLog(a.audit),
+        audit=_audit_log(a.audit),
         state_path=a.state,
     )
     gw = McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all)
@@ -96,7 +106,7 @@ def _mcp_http(a: argparse.Namespace) -> int:
 
     listen = a.listen or (f"0.0.0.0:{os.environ['PORT']}" if "PORT" in os.environ else None)
     host, _, port = (listen or "127.0.0.1:8080").rpartition(":")
-    log = audit.AuditLog(stream=sys.stdout) if a.audit == "-" else audit.AuditLog(a.audit)
+    log = _audit_log(a.audit)
     il = Interlock(Policy.from_file(a.policy), audit=log, state_path=a.state)
     gw = HttpGateway(
         McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all),
@@ -112,7 +122,7 @@ def _mcp_http(a: argparse.Namespace) -> int:
 
 def _latch_op(a: argparse.Namespace) -> int:
     store = open_store(a.state)
-    log = audit.AuditLog(a.audit) if a.audit else None
+    log = _audit_log(a.audit) if a.audit else None
     try:
         if a.cmd == "status":
             locked, estop = store.load()
@@ -140,6 +150,54 @@ def _latch_op(a: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_export(a: argparse.Namespace) -> int:
+    from . import retention
+
+    years = a.retain_years or retention.PROFILES[a.profile]
+    since = audit.GENESIS
+    if a.since_manifest:
+        since = json.loads(open(a.since_manifest).read())["chain_tail"]
+    try:
+        seg, man, m = retention.export(a.log, a.out, years, since=since)
+        print(f"exported {m['records']} records -> {seg}")
+        print(f"manifest {man} (retain until {m['retain_until']})")
+        if a.s3:
+            from datetime import datetime
+
+            import boto3  # optional: pip install boto3
+
+            bucket, prefix = retention.parse_s3_url(a.s3)
+            client = boto3.client("s3", endpoint_url=a.s3_endpoint)
+            until = datetime.fromisoformat(m["retain_until"])
+            for key in retention.upload_locked(client, bucket, prefix, [seg, man], until):
+                print(f"uploaded s3://{bucket}/{key} (Object Lock COMPLIANCE)")
+    except (retention.ExportError, OSError, ValueError, KeyError) as e:
+        print(f"audit-export: FAILED: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _verify_export(a: argparse.Namespace) -> int:
+    from . import retention
+
+    try:
+        m = retention.verify_export(a.manifest)
+    except (retention.ExportError, OSError, ValueError, KeyError) as e:
+        print(f"export BROKEN: {e}", file=sys.stderr)
+        return 1
+    print(f"export OK: {m['records']} records, {m['first_ts']} .. {m['last_ts']}")
+    return 0
+
+
+def _operator_id(a: argparse.Namespace) -> int:
+    key = audit.operator_key_from_env()
+    if key is None:
+        print(f"set {audit.OPERATOR_KEY_ENV} to the key file", file=sys.stderr)
+        return 2
+    print(audit.AuditLog(operator_key=key).operator_id(a.name))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="interlock", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -164,6 +222,27 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("verify-audit", help="verify an audit log hash chain")
     r.add_argument("log")
     r.set_defaults(fn=_verify)
+
+    x = sub.add_parser("audit-export", help="export a verified, write-once audit segment")
+    x.add_argument("log")
+    x.add_argument("--out", required=True, help="archive directory")
+    g = x.add_mutually_exclusive_group(required=True)
+    g.add_argument("--profile", choices=["1y", "5y"], help="retention profile (see COMPLIANCE.md)")
+    g.add_argument("--retain-years", type=int, help="retention in years")
+    x.add_argument("--since-manifest", help="export only what came after this earlier export")
+    x.add_argument("--s3", help="also upload with Object Lock: s3://bucket/prefix (needs boto3)")
+    x.add_argument("--s3-endpoint", help="S3-compatible endpoint URL (on-prem object store)")
+    x.set_defaults(fn=_audit_export)
+
+    ve = sub.add_parser("verify-export", help="check an exported segment against its manifest")
+    ve.add_argument("manifest")
+    ve.set_defaults(fn=_verify_export)
+
+    oi = sub.add_parser(
+        "operator-id", help=f"pseudonym for a name (key file from ${audit.OPERATOR_KEY_ENV})"
+    )
+    oi.add_argument("name")
+    oi.set_defaults(fn=_operator_id)
 
     m = sub.add_parser("mcp-proxy", help="gate a stdio MCP server: ... -- <server command>")
     m.add_argument("--policy", required=True)

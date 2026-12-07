@@ -40,6 +40,15 @@ x = [0.30, 0.60]
 y = [-0.20, 0.20]
 z = [0.05, 0.90]
 
+# Optional plausibility check of the straight path to the target (Python API:
+# Interlock(pose=...) must supply the current TCP pose). Not path supervision:
+# MoveJ arcs and the robot's links are not modelled. See COMPLIANCE.md.
+# [tools.move_arm.path]
+# motion = "linear"        # "joint" requires margin > 0
+# margin = 0.05            # m added to every keep-out box
+# max_pose_age_s = 0.2     # older pose -> deny
+# inflight_s = 5.0         # a target allowed this recently may still be under way
+
 [tools.set_gripper]
 class = "actuate"
 params.width_mm = { type = "number", min = 0, max = 85 }

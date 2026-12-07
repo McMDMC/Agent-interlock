@@ -1,5 +1,6 @@
 """agent-interlock: a safety interlock for AI agent tool calls."""
 
+from ._version import __version__
 from .audit import AuditLog, verify
 from .decision import Approval, Decision, ToolCall, Verdict
 from .engine import Interlock
@@ -17,6 +18,6 @@ __all__ = [
     "ToolCall",
     "Verdict",
     "guarded",
+    "__version__",
     "verify",
 ]
-__version__ = "0.5.0"

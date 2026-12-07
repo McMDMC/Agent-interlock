@@ -1,8 +1,14 @@
 # agent-interlock
 
-A safety interlock for AI agent tool calls. It is built for agents that
+A deterministic gate for AI agent tool calls. It is built for agents that
 move real hardware (robot arms, conveyors, PLC-driven cells) but works the
 same way for any tool an agent calls.
+
+> **Not a safety component.** agent-interlock keeps an agent inside the
+> limits the machine was assessed for and records every decision. It has
+> no Performance Level or SIL and does not replace the machine's
+> safety-related control (E-stop circuit, safe zones, STO). Layering,
+> Machinery Regulation notes and records: [COMPLIANCE.md](COMPLIANCE.md).
 
 Every tool call goes through `Interlock.check()` before it runs. The call is
 checked against a declared policy and gets one of four verdicts: **allow**,
@@ -32,12 +38,12 @@ project does the same for agents.
 | Machine safety | agent-interlock |
 |---|---|
 | Safe operating envelope | `params` with `min`/`max`/`enum`/`pattern`, fail closed |
-| Light curtain / restricted zone | `keepout` boxes |
+| Restricted zone (as a request filter, not a safeguard) | `keepout` boxes, optional path plausibility check |
 | Lockout/tagout (LOTO) | Repeated violations quarantine the agent; only a named operator can `release()` |
 | E-stop | `estop()` latches and blocks every `actuate` tool until `reset_estop(operator=...)` |
 | Commissioning / test run | `mode = "observe"`: log only, no blocking (E-stop and lockouts are still enforced) |
 | Two-person rule / permit to work | `require_approval = true` → `HOLD` until an approver says yes |
-| Machine logbook | Hash-chained JSONL audit trail, `interlock verify-audit` |
+| Machine logbook | Hash-chained JSONL audit trail, `interlock verify-audit`, write-once export |
 
 Inspired by the gateway pattern in Cisco's open-source
 [DefenseClaw](https://siliconangle.com/2026/03/23/cisco-debuts-new-ai-agent-security-features-open-source-defenseclaw-tool/)
@@ -119,7 +125,9 @@ from google.adk.agents import RunConfig
 from agent_interlock.budget import Budget, Price, PriceTable
 from agent_interlock.adapters.adk_budget import BudgetPlugin
 
-prices = PriceTable({"gemini-2.5-flash": Price(input=0.30, output=2.50, cached_input=0.03)})  # EUR / 1M tokens
+prices = PriceTable(
+    {"gemini-2.5-flash": Price(input=0.30, output=2.50, cached_input=0.03)}
+)  # EUR / 1M tokens
 budget = Budget(max_eur=0.50, prices=prices, audit=il.audit)  # same chain as the interlock
 app = App(name="cell", root_agent=agent, plugins=[InterlockPlugin(il), BudgetPlugin(budget)])
 # keep ADK's own call limit as a second, independent stop
@@ -256,8 +264,8 @@ credentials come from ADC, the project from the environment or
 
 * `check()` never waits on the network: a background thread reads the
   document every 0.5 s, so an E-stop reaches other hosts within about that.
-* Writes are Firestore transactions; concurrent latches don't overwrite
-  each other.
+* Each latch is its own field, written without a transaction: hosts that
+  latch at the same moment neither overwrite nor block each other.
 * No successful read for 5 s → the E-stop reads as latched
   (`state backend unreachable`) until the document is readable again.
 * A lockout or E-stop that can't be written applies locally at once and is
@@ -274,9 +282,33 @@ interlock estop   --state firestore://latches/cell-1 --source plc --reason "door
 ```
 
 Policy hot-reload: `Interlock.reload(policy, operator=...)`, or SIGHUP for
-the gateway. Every audit log starts with the SHA-256 of the active policy,
-and every reload records the old and new hash. For any decision you can
-prove which policy made it.
+the gateway. Every audit log starts with the gateway version and the
+SHA-256 of the active policy, and every reload records the old and new
+hash. For any decision you can prove which code and which policy made it.
+
+### Audit records: export, write-once storage, pseudonyms
+
+```bash
+interlock audit-export audit.jsonl --out /srv/audit-archive --profile 5y
+interlock audit-export audit.jsonl --out /srv/audit-archive --profile 5y \
+    --since-manifest /srv/audit-archive/<previous>.manifest.json \
+    --s3 s3://cell-audit/cell-1 --s3-endpoint https://s3.plant.local   # pip install boto3
+interlock verify-export /srv/audit-archive/<segment>.manifest.json
+```
+
+An export checks the hash chain first (a broken chain is never exported),
+then writes a read-only segment and a manifest: SHA-256, first and last
+record, the hash it continues from, versions and policy hashes inside,
+`retain_until`. Segments chain together, so the archive can be verified
+without the live log. `--s3` stores both with S3 Object Lock (COMPLIANCE
+mode) until `retain_until`, on AWS or an on-prem S3-compatible store, and
+refuses a bucket without Object Lock.
+
+Operator names are personal data. With `INTERLOCK_OPERATOR_KEY_FILE` set,
+every operator is stored as `op-<HMAC-SHA256>`, in the log, in decision
+reasons and in the latch file; `interlock operator-id "Name"` recomputes an
+id for whoever holds the key. Which period applies (`1y`, `5y`) and who
+holds the key: [COMPLIANCE.md](COMPLIANCE.md).
 
 ## Policy (TOML)
 
@@ -319,6 +351,27 @@ Rules:
 
 Optional per tool: `agents = ["name", ...]` restricts which agents may call it.
 
+**Path plausibility check** (Python API, needs a pose source):
+
+```toml
+[tools.move_arm.path]
+motion = "linear"        # "joint" (MoveJ) requires margin > 0
+margin = 0.05            # m added to every keep-out box
+max_pose_age_s = 0.2     # older pose -> deny
+inflight_s = 5.0         # a target allowed this recently may still be under way
+```
+
+```python
+il = Interlock(policy, pose=lambda call: (latest_tcp_pose, latest_pose_time))
+```
+
+Denies when the straight segment from the current pose, or from a target
+allowed within `inflight_s`, crosses an inflated keep-out box, or when the
+robot already sits inside one. No pose, a stale or incomplete pose: deny.
+This is a plausibility check, not path supervision: a MoveJ arc, the
+robot's links and the time between pose and command are not modelled.
+Safe zones belong in the robot's safety controller.
+
 ## CLI
 
 ```bash
@@ -329,6 +382,9 @@ interlock bench    policies/robot_cell.toml --tool move_arm --args '{"x":0.1,"y"
 interlock mcp-proxy --policy ... -- <server command>
 interlock mcp-http  --policy ... --upstream http://127.0.0.1:8081/mcp
 interlock estop | reset | release | status --state latch.json
+interlock audit-export audit.jsonl --out DIR --profile 1y|5y [--s3 s3://bucket/prefix]
+interlock verify-export DIR/<segment>.manifest.json
+interlock operator-id "Name"      # needs INTERLOCK_OPERATOR_KEY_FILE
 ```
 
 ## Performance
@@ -349,13 +405,18 @@ costs one append and one SHA-256.
 
 ## Limits
 
-* This is a **software** interlock. It does not replace a safety-rated
-  controller, a hardware E-stop circuit or a risk assessment (ISO 12100,
-  ISO 10218, IEC 62061 / ISO 13849). Treat it as one more layer that stops
-  the agent from asking for something dangerous in the first place.
+* **Not a safety component.** No Performance Level or SIL. It does not
+  replace the safety-related control system, a hardware E-stop circuit or
+  a risk assessment (ISO 12100, ISO 10218, IEC 62061 / ISO 13849). It is
+  the layer in front of that, which keeps the agent from asking for
+  something outside the assessed limits. See [COMPLIANCE.md](COMPLIANCE.md).
+* The path check models a straight segment of one point (the TCP). Joint
+  moves, links and tools are not covered.
 * Policy limits in `policies/robot_cell.toml` are illustrative.
-* The audit log is tamper-*evident*, not tamper-*proof*. Ship it off the box
-  (Cloud Logging, a WORM bucket) if an attacker could rewrite the whole file.
+* The audit log is tamper-*evident*, not tamper-*proof*. Export it to
+  write-once storage (`audit-export --s3` with Object Lock) if an attacker
+  could rewrite the whole file. Read-only local files stop accidents, not
+  an administrator.
 * Lockouts and the E-stop are shared through a local file (one host) or a
   Firestore document (many hosts; propagation ≈ poll interval, 0.5 s by
   default). Rate windows and violation counters are per process.
@@ -375,6 +436,9 @@ costs one append and one SHA-256.
 - [x] Trips and actuator faults on MCP results (stdio + HTTP)
 - [x] Shared state backend for multi-host (Firestore)
 - [x] Cloud Logging audit sink (`--audit -` → stdout → `jsonPayload`)
+- [x] Gateway version, policy hash and operator id scheme in every chain
+- [x] Retention export with Object Lock, operator pseudonyms
+- [x] Path plausibility check (straight segment, pose age, in-flight target)
 - [ ] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
 - [ ] ROS 2 adapter (gate `/cmd_vel`, action goals)
 - [ ] Policy export to OPA/Rego

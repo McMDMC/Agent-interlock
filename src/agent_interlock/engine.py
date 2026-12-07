@@ -14,19 +14,24 @@ Machine-safety semantics, applied to agents:
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ._version import __version__
 from .audit import AuditLog
 from .decision import Approval, Decision, ToolCall, Verdict
-from .policy import Policy
+from .policy import Policy, ToolRule, segment_hits_box
 from .state import open_store
 
 Approver = Callable[[ToolCall], bool]
+# Returns (axis -> value, timestamp on the interlock's clock), or None if unknown.
+# Called with the interlock's lock held: return a cached pose, don't block.
+PoseSource = Callable[[ToolCall], "tuple[Mapping[str, float], float] | None"]
 _KEEP = object()
 
 
@@ -39,11 +44,15 @@ class Interlock:
         clock: Callable[[], float] = time.monotonic,
         state_path: str | Path | None = None,
         store: Any = None,
+        pose: PoseSource | None = None,
     ) -> None:
         self.policy = policy
         self.audit = audit if audit is not None else AuditLog()
         self.approver = approver
         self._clock = clock
+        self.pose = pose
+        # tool -> (last allowed target, when): that move may still be running
+        self._inflight: dict[str, tuple[dict[str, float], float]] = {}
         self._lock = threading.Lock()
         self._calls: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._violations: dict[str, deque[float]] = defaultdict(deque)
@@ -53,10 +62,14 @@ class Interlock:
         self._estop: str | None = None
         if self._store:
             self._locked_out, self._estop = self._store.load()
+        # The first record says which code and which policy made the decisions that follow.
         self.audit.event(
             "start",
+            version=__version__,
             policy=policy.digest,
             mode=policy.mode,
+            operator_ids="hmac-sha256" if self.audit.pseudonymous else "plain",
+            operator_key=self.audit.key_fingerprint,
             locked_out=sorted(self._locked_out),
             estop=self._estop,
         )
@@ -88,7 +101,7 @@ class Interlock:
         latency_us = (time.perf_counter() - t0) * 1e6
         operator: str | None = None
         if verdict is Verdict.HOLD and approval is not None:
-            operator = approval.operator or "unidentified"
+            operator = self.audit.operator_id(approval.operator or "unidentified")
             if approval.approved:
                 verdict, rule, reason = Verdict.ALLOW, "approval", f"approved by {operator}"
             else:
@@ -113,6 +126,15 @@ class Interlock:
             operator=operator,
         )
         self.audit.decision(d)
+        if d.allowed and d.verdict is Verdict.ALLOW:
+            rule = self.policy.tools.get(call.tool)
+            if rule is not None and rule.path is not None:
+                axes = {a for box in rule.keepout for a in box.bounds}
+                with self._lock:
+                    self._inflight[call.tool] = (
+                        {a: float(call.args[a]) for a in axes},
+                        self._clock(),
+                    )
         return d
 
     def _evaluate(self, call: ToolCall) -> tuple[Verdict, str, str]:
@@ -145,6 +167,9 @@ class Interlock:
                 reason = f"target inside keep-out zone {box.name!r}"
                 return Verdict.DENY, f"keepout:{box.name}", reason
 
+        if rule.path is not None and (hit := self._path_violation(call, rule)) is not None:
+            return Verdict.DENY, hit[0], hit[1]
+
         if rule.rate is not None:
             now = self._clock()
             window = self._calls[(call.agent, call.tool)]
@@ -161,6 +186,56 @@ class Interlock:
         if rule.require_approval:
             return Verdict.HOLD, "approval", "requires operator approval"
         return Verdict.ALLOW, "", "ok"
+
+    def _path_violation(self, call: ToolCall, rule: ToolRule) -> tuple[str, str] | None:
+        """Straight-segment plausibility check against the inflated keep-out boxes.
+
+        Fails closed: no pose source, no pose, a stale or incomplete pose all deny.
+        """
+        pc = rule.path
+        assert pc is not None
+        axes = {a for box in rule.keepout for a in box.bounds}
+        target = {a: float(call.args[a]) for a in axes}  # validated: required numbers
+        if self.pose is None:
+            return "path:pose", "path check configured but the interlock has no pose source"
+        try:
+            got = self.pose(call)
+        except Exception as e:  # noqa: BLE001 - a broken sensor feed is a deny, not a crash
+            return "path:pose", f"pose source failed: {type(e).__name__}: {e}"[:200]
+        if got is None:
+            return "path:pose", "no current pose"
+        pose, ts = got
+        age = self._clock() - ts
+        if not 0 <= age <= pc.max_pose_age_s:
+            return "path:pose", f"pose is {age:.3f} s old (max {pc.max_pose_age_s} s)"
+        try:
+            start = {a: float(pose[a]) for a in axes}
+        except (KeyError, TypeError, ValueError):
+            return "path:pose", f"pose lacks axes {sorted(axes - set(pose))} or is not numeric"
+        if not all(map(math.isfinite, start.values())):
+            return "path:pose", "pose has non-finite values"
+
+        starts = [("current pose", start)]
+        prev = self._inflight.get(call.tool)
+        if prev is not None and self._clock() - prev[1] <= pc.inflight_s:
+            # The previous move may still be running: check from its target too.
+            starts.append(("previous target", prev[0]))
+        for box in rule.keepout:
+            bounds = pc.inflate(box)
+            for label, a in starts:
+                if all(lo <= a[ax] <= hi for ax, (lo, hi) in bounds.items()):
+                    return (
+                        f"path:{box.name}",
+                        f"{label} is inside keep-out zone {box.name!r} (+{pc.margin} m margin); "
+                        "recover under operator control",
+                    )
+                if segment_hits_box(a, target, bounds):
+                    return (
+                        f"path:{box.name}",
+                        f"straight path from {label} crosses keep-out zone {box.name!r} "
+                        f"(+{pc.margin} m margin; {pc.motion}-move plausibility check)",
+                    )
+        return None
 
     def _record_violation(self, agent: str, reason: str) -> None:
         limit = self.policy.lockout_after
@@ -256,6 +331,7 @@ class Interlock:
 
     def lockout(self, agent: str, operator: str, reason: str = "manual") -> None:
         with self._lock:
+            operator = self.audit.operator_id(operator)  # the latch reason must not leak the name
             self._latch(lock=(agent, f"{reason} (by {operator})"))
             self.audit.event("lockout", agent=agent, operator=operator, reason=reason)
 

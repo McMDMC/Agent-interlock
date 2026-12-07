@@ -105,19 +105,19 @@ def test_latch_survives_restart(doc):
 
 
 def test_concurrent_lockouts_are_not_lost(doc):
-    stores = [store(doc, poll_s=0) for _ in range(4)]
+    stores = [store(doc, poll_s=0) for _ in range(8)]
     for s in stores:
         s.load()
 
     def lock(i):
         stores[i].update(lambda locked, e: ({**locked, f"agent-{i}": "x"}, e))
 
-    threads = [threading.Thread(target=lock, args=(i,)) for i in range(4)]
+    threads = [threading.Thread(target=lock, args=(i,)) for i in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert sorted(store(doc, poll_s=0).load()[0]) == [f"agent-{i}" for i in range(4)]
+    assert sorted(store(doc, poll_s=0).load()[0]) == [f"agent-{i}" for i in range(8)]
 
 
 # --------------------------------------------------------------- failures

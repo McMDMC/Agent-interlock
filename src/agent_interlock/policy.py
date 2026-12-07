@@ -76,6 +76,45 @@ class KeepOut:
 
 
 @dataclass(frozen=True, slots=True)
+class PathCheck:
+    """Plausibility check of the straight segment from the current pose to the target.
+
+    Not path supervision: a joint move (MoveJ) sweeps an arc, links and the
+    elbow are not modelled, and the pose is a snapshot. Safe zones and
+    speeds belong in the robot's safety controller (SLP/SLS, STO).
+    """
+
+    motion: str  # "linear" (MoveL) or "joint" (MoveJ, needs a margin)
+    margin: float  # keep-out boxes are inflated by this much on every axis
+    max_pose_age_s: float  # older pose -> DENY
+    inflight_s: float  # a target allowed this recently may still be under way
+
+    def inflate(self, box: KeepOut) -> dict[str, tuple[float, float]]:
+        return {a: (lo - self.margin, hi + self.margin) for a, (lo, hi) in box.bounds.items()}
+
+
+def segment_hits_box(
+    start: dict[str, float], end: dict[str, float], bounds: dict[str, tuple[float, float]]
+) -> bool:
+    """Does the straight segment start->end pass through the axis-aligned box? (slab test)"""
+    t0, t1 = 0.0, 1.0
+    for axis, (lo, hi) in bounds.items():
+        a, b = start[axis], end[axis]
+        d = b - a
+        if abs(d) < 1e-12:
+            if not lo <= a <= hi:
+                return False
+            continue
+        ta, tb = (lo - a) / d, (hi - a) / d
+        if ta > tb:
+            ta, tb = tb, ta
+        t0, t1 = max(t0, ta), min(t1, tb)
+        if t0 > t1:
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
 class RateLimit:
     max_calls: int
     per_s: float
@@ -134,6 +173,7 @@ class ToolRule:
     strict: bool = True  # reject args that are not declared in params
     agents: frozenset[str] | None = None  # None = any agent
     trips: tuple[Trip, ...] = ()
+    path: PathCheck | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,7 +284,38 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
         trips=tuple(
             _trip(f"{where}.trip", i, t, params) for i, t in enumerate(spec.get("trip", []))
         ),
+        path=_path(f"{where}.path", spec["path"], keepout) if "path" in spec else None,
     )
+
+
+def _path(where: str, spec: Any, keepout: list[KeepOut]) -> PathCheck:
+    if not isinstance(spec, dict):
+        raise PolicyError(f"{where} must be a table")
+    if not keepout:
+        raise PolicyError(f"{where}: a path check needs at least one keepout zone")
+    unknown = set(spec) - {"motion", "margin", "max_pose_age_s", "inflight_s"}
+    if unknown:
+        raise PolicyError(f"{where}: unknown keys {sorted(unknown)}")
+    motion = spec.get("motion")
+    if motion not in ("linear", "joint"):
+        raise PolicyError(f'{where}.motion must be "linear" or "joint"')
+    try:
+        margin = float(spec.get("margin", 0.0))
+        age = float(spec["max_pose_age_s"])
+        inflight = float(spec.get("inflight_s", 5.0))
+    except KeyError:
+        raise PolicyError(f"{where}.max_pose_age_s is required") from None
+    except (TypeError, ValueError):
+        raise PolicyError(f"{where}: margin, max_pose_age_s, inflight_s must be numbers") from None
+    if not all(map(math.isfinite, (margin, age, inflight))) or margin < 0 or age <= 0:
+        raise PolicyError(f"{where}: need margin >= 0, max_pose_age_s > 0")
+    if inflight < 0:
+        raise PolicyError(f"{where}.inflight_s must be >= 0")
+    if motion == "joint" and margin <= 0:
+        # A straight line says little about a joint move's arc. Make the
+        # author choose a margin instead of implying coverage.
+        raise PolicyError(f'{where}: motion = "joint" needs margin > 0 (the arc is not modelled)')
+    return PathCheck(motion, margin, age, inflight)
 
 
 def _trip(where: str, i: int, spec: dict[str, Any], params: dict[str, ParamRule]) -> Trip:
