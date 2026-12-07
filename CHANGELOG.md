@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- **Positioning:** README and new `COMPLIANCE.md` state plainly that this
+  is not a safety component (no PL/SIL); layer model against the
+  safety-related control system, notes on substantial modification,
+  records under Annex III 1.1.9 / 1.2.1 (with verification status),
+  EN 50742 status, works-council template.
+- **Audit:** start record carries gateway version, policy hash and the
+  operator id scheme. `INTERLOCK_OPERATOR_KEY_FILE` pseudonymises
+  operators (HMAC-SHA256) in log, reasons and latch file;
+  `interlock operator-id`. `interlock audit-export` writes verified,
+  read-only, chained segments with a manifest and `retain_until`;
+  `--s3` uploads with Object Lock COMPLIANCE; `interlock verify-export`.
+- **Path plausibility check:** `[tools.X.path]` + `Interlock(pose=...)`.
+  Straight segment from current pose and from an in-flight target against
+  inflated keep-out boxes; fails closed on missing or stale pose.
+- Optional extra `s3` (boto3).
+
 ## 0.5.0
 
 - **HOLD through ADK's own tool confirmation.** With no `approver` set,

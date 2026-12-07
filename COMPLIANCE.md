@@ -1,0 +1,154 @@
+# Compliance notes
+
+Status: December 2026. This is engineering guidance, not legal advice.
+Check every legal reference below against the text in the Official
+Journal before you rely on it; items marked *unverified* could not be
+checked against the original.
+
+## 1. What agent-interlock is, and what it is not
+
+agent-interlock is a **deterministic gate between an AI agent and the
+machine's existing control system**. It decides whether a tool call the
+agent asks for is passed on, and records why.
+
+It is **not a safety component** in the sense of Regulation (EU)
+2023/1230, has no Performance Level (ISO 13849-1) or SIL (IEC 62061), and
+must not be sold, configured or documented as one. Protection of people
+stays with the machine's safety-related control system.
+
+| Layer | Job | Who provides it |
+|---|---|---|
+| **2. Safety-related control** | Protect people: E-stop circuit, guards, light curtains, safe zones and speeds (SLP/SLS), STO. Rated to ISO 13849 / IEC 62061. | Machine or robot manufacturer, integrator |
+| **1. agent-interlock** | Keep the agent inside the operating limits the machine was assessed for: reject out-of-envelope, nonsensical or unapproved commands before they reach the controller; human approval (HOLD); lockout of a misbehaving agent; record every decision. | You, in front of the agent |
+
+Layer 1 reduces how often layer 2 has to act. It never replaces it, and
+layer 2 must be dimensioned as if layer 1 did not exist.
+
+## 2. Where it helps: adding an agent to an existing machine
+
+A modification that affects safety can make the person who carries it out
+the manufacturer of the modified machine (Regulation (EU) 2023/1230,
+Art. 3(16) "substantial modification" and Art. 18). Purely digital
+changes count too, including changes to control software.
+
+agent-interlock can support, not decide, the risk assessment argument
+that connecting an agent does **not** change the machine's assessed
+limits:
+
+* The agent only reaches the controller through declared tools with
+  declared ranges (`params`, `keepout`, `rate`), so it cannot request
+  anything the existing operator interface could not.
+* Commands that change behaviour (programs, configuration) need a named
+  human (`require_approval`).
+* The safety-related control system is untouched: the gate sits upstream
+  of it, and an E-stop or trip from the cell blocks all actuation.
+* The policy file and its hash are part of the technical record (see 4).
+
+Whether a modification is substantial is decided per machine in the risk
+assessment. If the agent can bypass the gate (another network path to the
+controller, a second credential), the argument does not hold.
+
+## 3. Path check: a plausibility layer
+
+`[tools.X.path]` tests the straight segment from the current pose (and
+from a recently allowed target that may still be under way) against the
+keep-out boxes. Limits, by design:
+
+* A joint move (MoveJ) sweeps an arc in Cartesian space; a straight line
+  says little about it. `motion = "joint"` therefore requires an explicit
+  `margin`, and still is not coverage.
+* Only the point the pose describes (usually the TCP) is checked. The
+  elbow, other links, tools and workpieces are not modelled.
+* The pose is a snapshot. `max_pose_age_s` and `inflight_s` narrow the
+  race between reading the pose and the command arriving; they do not
+  close it.
+
+Call it "path plausibility check" in your documentation. Do not cite it as
+the means to keep the machine inside its movement space under Annex III
+1.2.1. Safe zones belong in the robot's safety controller.
+
+## 4. Records
+
+| What the requirement asks for (paraphrase) | Source | Status of the source | What agent-interlock records |
+|---|---|---|---|
+| Evidence of legitimate or illegitimate intervention in safety-relevant software or its configuration | Annex III 1.1.9 | consistent across secondary sources; original text not read | Every policy load (`start`) and reload (`policy_reload`) with SHA-256, the gateway version, who reloaded (or `SIGHUP`) |
+| For machines with self-evolving behaviour: recording of the safety-related decision-making process, kept **one year** after collection | Annex III 1.2.1 | supported by EUR-Lex excerpts in search results | Every decision with verdict, rule, reason, arguments, operator |
+| Tracing log of interventions and of safety software versions uploaded after placing on the market, **five years** | Annex III 1.2.1 | *unverified*: one secondary source only | Same records as 1.1.9; export with `--profile 5y` if your assessment says it applies |
+
+Whether an agent built on a frozen (non-learning) model counts as
+"self-evolving behaviour" is an open question. Decide it in the risk
+assessment and pick the retention period accordingly.
+
+**How records are kept**
+
+* Hash-chained JSONL (`audit.jsonl`): editing or deleting a line breaks
+  the chain (`interlock verify-audit`). Tamper-evident, not tamper-proof.
+* `interlock audit-export LOG --out DIR --profile 1y|5y`: verifies the
+  chain and writes a read-only segment plus manifest (SHA-256, first and
+  last record, versions, policy hashes, `retain_until`). Successive
+  exports chain together (`--since-manifest`); `interlock verify-export`
+  checks a segment on its own.
+* `--s3 s3://bucket/prefix --s3-endpoint https://...`: uploads with S3
+  Object Lock in COMPLIANCE mode until `retain_until`. The bucket must
+  have Object Lock enabled; the export refuses one without it. Keep the
+  store on the plant network if records must not leave the site.
+* Local files set to read-only stop accidents, not an administrator. For
+  write-once storage you need WORM-capable storage.
+
+## 5. Data protection and works council
+
+Operator identities in the log (approvals, resets, releases, reloads)
+identify employees. In Germany, a technical system able to monitor
+employee behaviour or performance is subject to co-determination
+(§ 87 (1) no. 6 BetrVG).
+
+* Set `INTERLOCK_OPERATOR_KEY_FILE` to a key file (≥ 16 bytes) and every
+  operator is stored as `op-` + HMAC-SHA256 (16 hex digits). Names reach
+  neither the log, the decision reasons nor the latch file. The start
+  record holds the key's fingerprint, not the key.
+* Re-identification needs the key: `interlock operator-id "Name"` prints
+  that person's id. Who holds the key and when it may be used is for the
+  works agreement to decide.
+* Alternatively use role or shift ids (`shift-B-lead`) as operator names
+  and keep no mapping at all.
+
+Template clauses for a works agreement (German, to adapt with your works
+council and data protection officer):
+
+> **Zweck.** Das Protokoll dient ausschließlich dem Nachweis der
+> Maschinensicherheit und der Fehleranalyse. Eine Leistungs- oder
+> Verhaltenskontrolle der Beschäftigten findet nicht statt.
+>
+> **Daten.** Protokolliert werden Zeitpunkt, Werkzeug, Parameter und
+> Entscheidung jedes Agentenbefehls sowie bei Freigaben, Quittierungen
+> und Policy-Änderungen eine pseudonyme Kennung der handelnden Person.
+>
+> **Pseudonymisierung.** Kennungen werden mit einem Schlüssel
+> pseudonymisiert. Der Schlüssel wird von [Betriebsrat / Datenschutz]
+> verwahrt. Eine Aufdeckung ist nur bei [Arbeitsunfall, behördlicher
+> Anforderung, …] und nur im Vier-Augen-Prinzip mit [Betriebsrat]
+> zulässig; jede Aufdeckung wird dokumentiert.
+>
+> **Aufbewahrung.** [1 / 5] Jahre ab Erfassung, danach Löschung.
+> Exporte werden schreibgeschützt am Standort [Ort] gespeichert.
+>
+> **Zugriff.** Lesezugriff haben [Rollen]. Auswertungen über einzelne
+> Personen sind ausgeschlossen.
+
+## 6. Standards status
+
+| Item | Status (Dec 2026) | Use |
+|---|---|---|
+| Regulation (EU) 2023/1230 | Applies from 20 January 2027 | Legal basis |
+| EN 50742 (machinery, protection against corruption) | Ratified 13 Nov 2026, published 20 Nov 2026 per CENELEC tracker reports; **not harmonised, not listed in the Official Journal** | State of the art in the technical file; gives no presumption of conformity yet. Its SRSL levels are known to us only from the March 2026 draft. |
+| ISO 13849-1 / IEC 62061 | Harmonised | Apply to layer 2. agent-interlock claims no PL or SIL. |
+| Annex I Part A (notified body for ML-based safety components with self-evolving behaviour) | n/a | agent-interlock is deterministic and not a safety component; if you configure or sell it as one, you take on manufacturer obligations for it. |
+
+## Sources
+
+* Regulation (EU) 2023/1230, EUR-Lex: <https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32023R1230>
+* Annex III summaries: [Cenitia](https://cenitia.com/library/machinery-regulation-transition),
+  [sorena.io](https://www.sorena.io/artifacts/eu/machinery-regulation/software-and-cybersecurity-considerations)
+* Substantial modification and retrofit: [Ebner Stolz](https://www.ebnerstolz.de/de/unser-angebot/leistungen/rechtsberatung/produktsicherheit-und-produkthaftung/retrofit-refurbishment-second-life-maschinen-113696.html)
+* EN 50742: [legacymind](https://www.legacymind.de/wissen/en-50742),
+  [Certean](https://certean.com/signals/en-507422026-on-machinery-cyber-safety-protection-against-corruption-ratified-and-published-mwp0rfcb)

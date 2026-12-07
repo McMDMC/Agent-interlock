@@ -30,7 +30,8 @@ flowchart TB
     end
 
     subgraph persist["Persistence"]
-        audit["audit.py<br/>AuditLog (SHA-256 chain)"]
+        audit["audit.py<br/>AuditLog (SHA-256 chain, operator pseudonyms)"]
+        retention["retention.py<br/>audit-export (segments + manifest)"]
         state["state.py<br/>LatchStore (flock + atomic write)"]
         fstate["state_firestore.py<br/>FirestoreLatchStore (multi-host)"]
     end
@@ -61,6 +62,9 @@ flowchart TB
     state -->|firestore://| fstate
     policy -->|load + digest| toml
     audit --> auditfile
+    cli -->|audit-export · verify-export| retention
+    retention -->|verify chain, read| auditfile
+    retention -->|read-only / Object Lock| archive[("archive<br/>WORM / S3 Object Lock")]
     state --> latch
     fstate -->|poll 0.5 s · transactions| fsdoc
 
@@ -200,6 +204,7 @@ sequenceDiagram
 | `src/agent_interlock/decision.py` | `ToolCall`, `Decision`, `Verdict` value types |
 | `src/agent_interlock/audit.py` | Hash-chained JSONL audit log, `verify()` |
 | `src/agent_interlock/state.py` | `LatchStore`: persistent, cross-process lockouts and E-stop; `open_store()` picks file or `firestore://` |
+| `src/agent_interlock/retention.py` | Audit export: verified read-only segments + manifest, Object Lock upload |
 | `src/agent_interlock/state_firestore.py` | `FirestoreLatchStore`: latches shared across hosts, background poll, fail safe when unreachable |
 | `src/agent_interlock/mcp_gateway.py` | MCP protocol logic + stdio proxy: gates `tools/call`, filters `tools/list`, trips on results |
 | `src/agent_interlock/mcp_http.py` | Streamable HTTP reverse proxy: header/body validation, JSON + SSE relay |

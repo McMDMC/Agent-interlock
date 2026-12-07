@@ -21,9 +21,9 @@ dependencies = []  # core is stdlib-only (tomllib needs 3.11+)
 [project.optional-dependencies]
 adk = ["google-adk>=2.16"]  # plugin-driven tool confirmation tested on 2.16.0
 mcp = ["mcp>=2.3"]  # only for examples/mcp_robot_server.py and the SDK interop test
-gcp = ["google-cloud-firestore>=2.20"]
-s3 = ["boto3>=1.40"]  # audit-export --s3: upload with Object Lock  # firestore:// latch state shared across hosts
-dev = ["pytest>=8", "ruff>=0.6"]
+gcp = ["google-cloud-firestore>=2.20"]  # firestore:// latch state shared across hosts
+s3 = ["boto3>=1.40"]  # audit-export --s3: upload with Object Lock
+dev = ["pytest>=8", "ruff>=0.6", "moto[s3]>=5"]  # moto: Object Lock upload test
 
 [project.scripts]
 interlock = "agent_interlock.cli:main"
