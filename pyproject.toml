@@ -5,14 +5,22 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-interlock"
 dynamic = ["version"]
-description = "Safety interlock for AI agent tool calls: policy-gated, fail-closed, with lockout, E-stop and a tamper-evident audit trail."
+description = "Deterministic gate for AI agent tool calls (MCP, ADK, ROS 2): policy envelope, fail-closed, lockout, E-stop latch, tamper-evident audit trail. Not a safety component."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "McMDMC" }]
 keywords = ["ai-agents", "guardrails", "tool-calling", "mcp", "adk", "robotics", "safety"]
 classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Manufacturing",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Security",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -24,6 +32,11 @@ mcp = ["mcp>=2.3"]  # only for examples/mcp_robot_server.py and the SDK interop 
 gcp = ["google-cloud-firestore>=2.20"]  # firestore:// latch state shared across hosts
 s3 = ["boto3>=1.40"]  # audit-export --s3: upload with Object Lock
 dev = ["pytest>=8", "ruff>=0.6", "moto[s3]>=5"]  # moto: Object Lock upload test
+
+[project.urls]
+Source = "https://github.com/McMDMC/Agent-interlock"
+Changelog = "https://github.com/McMDMC/Agent-interlock/blob/main/CHANGELOG.md"
+Compliance = "https://github.com/McMDMC/Agent-interlock/blob/main/COMPLIANCE.md"
 
 [project.scripts]
 interlock = "agent_interlock.cli:main"

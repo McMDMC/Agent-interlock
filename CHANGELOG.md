@@ -1,6 +1,36 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (2026-12-08)
+
+First stable release. From here on the policy format, audit format, CLI
+and public Python API follow semantic versioning; what that covers is in
+[docs/stability.md](docs/stability.md).
+
+**Breaking (Safety fix): strict policy parsing.** Unknown keys at the top
+level, in `[interlock]`, `[tools.*]`, `params` and `rate` are refused, and
+booleans (`require_approval`, `strict`, `required`) must be `true` or
+`false`. In 0.x a misspelt `require_aproval = true` was ignored and the
+tool ran without approval; `strict = "false"` read as true. `min`/`max`
+must be finite numbers, `enum` a non-empty list, `rate.max` an integer,
+`violation_window_s` > 0, `keepout` an array of tables. Run
+`interlock validate` on every policy before updating.
+
+- Audit `start` record names the format (`agent-interlock-audit/1`);
+  `interlock verify-audit` refuses formats it does not know and reports
+  the record count. Logs from 0.x (no `format` field) still verify.
+- `SECURITY.md` (private reporting via GitHub, scope, supported versions),
+  `docs/stability.md` (what 1.x promises, deprecation rule, tested
+  platforms).
+- Release workflow: tag `vX.Y.Z` must match the version and have a
+  CHANGELOG section; builds sdist and wheel, runs the checks, writes
+  `SHA256SUMS`, signs build provenance (`gh attestation verify`), creates
+  the GitHub release.
+- CI covers Python 3.11 to 3.14.
+- Package description no longer says "safety interlock".
+- README: install from the Git tag or the release wheel. The name
+  `agent-interlock` on PyPI belongs to an unrelated project.
+
+Since 0.6.0:
 
 - **ROS 2 adapter** (`interlock ros2`, Jazzy and Lyrical): gates velocity
   topics (`Twist` / `TwistStamped`) and action goals (any action type,

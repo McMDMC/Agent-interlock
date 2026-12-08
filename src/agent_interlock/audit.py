@@ -20,6 +20,9 @@ from typing import IO, Any
 from .decision import Decision
 
 GENESIS = "0" * 64
+# Record layout and chaining rule. Changes only with a major version; readers
+# should refuse a log whose start record names a format they do not know.
+FORMAT = "agent-interlock-audit/1"
 
 
 def _digest(prev: str, body: dict[str, Any]) -> str:

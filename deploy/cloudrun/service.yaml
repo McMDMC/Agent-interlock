@@ -24,7 +24,7 @@ spec:
     spec:
       containers:
         - name: gateway
-          image: REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:0.4.0
+          image: REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:1.0.0
           ports:
             - containerPort: 8080
           args:

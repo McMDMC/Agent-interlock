@@ -16,6 +16,11 @@ jobs:
       matrix:
         python: ["3.11", "3.13"]
         extras: ["dev", "dev,adk,mcp"]
+        include:
+          - python: "3.12"
+            extras: "dev"
+          - python: "3.14"
+            extras: "dev"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

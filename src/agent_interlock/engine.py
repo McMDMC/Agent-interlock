@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ._version import __version__
+from .audit import FORMAT as AUDIT_FORMAT
 from .audit import AuditLog
 from .decision import Approval, Decision, ToolCall, Verdict
 from .policy import Policy, ToolRule, segment_hits_box
@@ -65,6 +66,7 @@ class Interlock:
         # The first record says which code and which policy made the decisions that follow.
         self.audit.event(
             "start",
+            format=AUDIT_FORMAT,
             version=__version__,
             policy=policy.digest,
             mode=policy.mode,

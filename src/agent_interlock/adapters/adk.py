@@ -167,7 +167,7 @@ def before_tool_callback(interlock: Interlock):
 
 
 def InterlockPlugin(interlock: Interlock, name: str = "agent_interlock"):  # noqa: N802
-    """Build an ADK plugin instance. Requires ``pip install agent-interlock[adk]``."""
+    """Build an ADK plugin instance. Requires the ``adk`` extra (see README, Install)."""
     from google.adk.plugins.base_plugin import BasePlugin
 
     class _InterlockPlugin(BasePlugin):

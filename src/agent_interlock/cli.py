@@ -62,8 +62,15 @@ def _check(a: argparse.Namespace) -> int:
 
 
 def _verify(a: argparse.Namespace) -> int:
-    ok, bad = audit.verify(audit.load(a.log))
-    print("chain OK" if ok else f"chain BROKEN at record {bad}")
+    records = audit.load(a.log)
+    # Logs from before 1.0 have no format field; they use the same layout.
+    formats = {r["format"] for r in records if r.get("kind") == "start" and "format" in r}
+    unknown = formats - {audit.FORMAT}
+    if unknown:
+        print(f"unknown audit format {sorted(unknown)}; this tool reads {audit.FORMAT}")
+        return 1
+    ok, bad = audit.verify(records)
+    print(f"chain OK ({len(records)} records)" if ok else f"chain BROKEN at record {bad}")
     return 0 if ok else 1
 
 
