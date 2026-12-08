@@ -71,7 +71,8 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
         def __init__(self) -> None:
             super().__init__(cfg.node_name)
             self._publish_fns: list[tuple[VelocityGate, Any]] = []
-            self._active: set[Any] = set()  # upstream goal handles still running
+            # upstream goal handles still running, by id() (ClientGoalHandle is not hashable)
+            self._active: dict[int, Any] = {}
             self._active_lock = threading.Lock()
             for route in cfg.velocity:
                 self._add_velocity(route)
@@ -158,12 +159,18 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
                     handle.abort()
                     return atype.Result()
                 with self._active_lock:
-                    self._active.add(upstream)
+                    self._active[id(upstream)] = upstream
                 try:
                     return self._follow(gate, call, client, handle, upstream, atype, route)
+                except Exception as e:  # noqa: BLE001 - the goal is out there: stop it
+                    upstream.cancel_goal_async()
+                    gate.lost(call, f"interlock error while following the goal: {e!r}"[:300])
+                    if handle.is_active:
+                        handle.abort()
+                    return atype.Result()
                 finally:
                     with self._active_lock:
-                        self._active.discard(upstream)
+                        self._active.pop(id(upstream), None)
 
             ActionServer(
                 self,
@@ -232,7 +239,7 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
                 for _ in range(3):
                     publish(out)
             with self._active_lock:
-                handles = list(self._active)
+                handles = list(self._active.values())
             for h in handles:
                 h.cancel_goal_async()
 

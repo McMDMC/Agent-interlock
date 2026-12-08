@@ -59,6 +59,8 @@ jobs:
     container: ros:${{ matrix.distro }}-ros-base
     env:
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      # ROS installs pytest plugins (launch_testing) that take over collection.
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
     defaults:
       run:
         shell: bash

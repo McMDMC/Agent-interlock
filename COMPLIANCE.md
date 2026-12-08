@@ -68,6 +68,26 @@ Call it "path plausibility check" in your documentation. Do not cite it as
 the means to keep the machine inside its movement space under Annex III
 1.2.1. Safe zones belong in the robot's safety controller.
 
+## 3a. Mobile robots (ROS 2 adapter)
+
+For driverless industrial trucks and AMRs, personnel protection is the
+safety-rated scanner fields and the stop function of the vehicle
+controller (ISO 3691-4). For a robot arm under ROS 2 it stays with the
+robot's safety controller (ISO 10218-1/-2:2025). The ROS 2 adapter only
+keeps the agent's velocity commands and navigation goals inside the
+envelope from the risk assessment:
+
+* Its stop is a command for zero velocity sent through the normal drive
+  controller (comparable to a controlled stop, not to STO). It is not a
+  stop function in the sense of ISO 13850 or IEC 60204-1 and must not be
+  documented as one.
+* It refuses out-of-range commands; it never clamps them. Speed limiting
+  that protects people (e.g. reduced speed near the scanner warning field)
+  belongs to the vehicle's safety controller.
+* Its guarantee depends on the agent having no other path to `/cmd_vel`
+  or the action servers. Enforce that with SROS2 access control and
+  record it in the risk assessment.
+
 ## 4. Records
 
 These obligations attach to the machine and its **safety-related control

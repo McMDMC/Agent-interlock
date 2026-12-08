@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **ROS 2 adapter** (`interlock ros2`, Jazzy and Lyrical): gates velocity
+  topics (`Twist` / `TwistStamped`) and action goals (any action type,
+  goal fields mapped to policy params in a `[ros2]` table of the policy
+  file). Refuses and stops, never clamps; dead man on input timeout; stale
+  stamped commands refused; latched E-stop or lockout stops a moving robot
+  and cancels running goals; cancels always pass; lost goal = fault;
+  zero velocity and goal cancel on shutdown. Audit and violations per
+  episode, not per message. Example `policies/amr_ros2.toml`; CI runs the
+  node against `ros:jazzy-ros-base` and `ros:lyrical-ros-base`.
+- `Interlock.check(record=False)` and `Interlock.record()` for streams.
+
 - **Gateway → upstream auth on Cloud Run:** `mcp-http --upstream-id-token`
   (and `--upstream-audience`) fetches a Google-signed ID token from the
   metadata server, caches it until 5 min before `exp`, and sends it as
