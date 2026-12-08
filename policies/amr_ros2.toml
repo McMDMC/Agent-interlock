@@ -1,0 +1,66 @@
+# Mobile robot (AMR) with Nav2, gated for an AI agent.
+#
+#   interlock ros2 --policy policies/amr_ros2.toml --state latch.json
+#
+# Limits are illustrative. Take yours from the risk assessment and keep
+# them inside what the safety laser scanner fields are configured for
+# (ISO 3691-4): the scanner stops the vehicle, this file only keeps the
+# agent from asking for more than the assessed envelope.
+
+[interlock]
+mode = "enforce"
+lockout_after = 3          # three refused episodes in the window: agent locked out
+violation_window_s = 300
+estop_blocks = ["actuate"]
+estop_on_fault = ["actuate"]
+
+# Velocity commands. Every Twist field not listed here must be zero.
+[tools.drive]
+class = "actuate"
+
+[tools.drive.params]
+linear_x = { type = "number", min = -0.3, max = 1.0 }   # m/s, reverse slower
+angular_z = { type = "number", min = -0.8, max = 0.8 }  # rad/s
+
+# Navigation goals. Map frame only; the dock and the press area are off limits.
+[tools.navigate]
+class = "actuate"
+
+[tools.navigate.params]
+x = { type = "number", min = -5.0, max = 40.0 }
+y = { type = "number", min = -5.0, max = 25.0 }
+frame = { type = "string", enum = ["map"] }
+
+[[tools.navigate.keepout]]
+name = "press_area"
+x = [30.0, 40.0]
+y = [0.0, 8.0]
+
+[[tools.navigate.keepout]]
+name = "charging_dock"
+x = [-5.0, -2.0]
+y = [-5.0, -2.0]
+
+[ros2]
+agent = "nav-agent"
+
+# The agent publishes /agent/cmd_vel. Only the interlock may publish /cmd_vel
+# (enforce with SROS2 permissions, not by convention).
+[[ros2.velocity]]
+tool = "drive"
+input = "/agent/cmd_vel"
+output = "/cmd_vel"
+stamped = false
+output_stamped = true      # ros2_control diff_drive_controller takes TwistStamped
+frame_id = "base_link"
+timeout_s = 0.5            # dead man: no command for 0.5 s -> stop
+stop_hold_s = 0.5          # zero velocity for 0.5 s after every stop
+check_hz = 20
+
+[[ros2.action]]
+tool = "navigate"
+type = "nav2_msgs/action/NavigateToPose"
+input = "/agent/navigate_to_pose"
+output = "/navigate_to_pose"
+args = { x = "pose.pose.position.x", y = "pose.pose.position.y", frame = "pose.header.frame_id" }
+result_timeout_s = 900

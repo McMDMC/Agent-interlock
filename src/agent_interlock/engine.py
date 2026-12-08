@@ -80,7 +80,9 @@ class Interlock:
 
     # ------------------------------------------------------------------ check
 
-    def check(self, call: ToolCall, approval: Approval | None = None) -> Decision:
+    def check(
+        self, call: ToolCall, approval: Approval | None = None, *, record: bool = True
+    ) -> Decision:
         """Decide one call.
 
         ``approval`` is a human's answer collected by the caller, for example
@@ -89,6 +91,12 @@ class Interlock:
         violation that appeared while the human was deciding; it only resolves
         a HOLD. Without ``approval``, a HOLD goes to the configured approver,
         if there is one.
+
+        ``record=False`` is for message streams (``cmd_vel`` at 50 Hz): the
+        decision is computed but neither written to the audit log nor counted
+        as a violation. The caller passes the first decision of each new
+        state to ``record()``, so one out-of-range episode is one violation,
+        not fifty. A HOLD is returned as is (streams cannot wait for a human).
         """
         t0 = time.perf_counter()
         with self._lock:
@@ -96,9 +104,11 @@ class Interlock:
             verdict, rule, reason = self._evaluate(call)
             # Lockouts and E-stops are hard stops: observe mode never overrides them.
             enforced = self.policy.mode == "enforce" or verdict is Verdict.LOCKOUT
-            if verdict is Verdict.DENY and enforced:
+            if record and verdict is Verdict.DENY and enforced:
                 self._record_violation(call.agent, reason)
         latency_us = (time.perf_counter() - t0) * 1e6
+        if not record:
+            return Decision(verdict, reason, call, rule, enforced, latency_us)
         operator: str | None = None
         if verdict is Verdict.HOLD and approval is not None:
             operator = self.audit.operator_id(approval.operator or "unidentified")
@@ -136,6 +146,17 @@ class Interlock:
                         self._clock(),
                     )
         return d
+
+    def record(self, d: Decision, violation: bool = True) -> None:
+        """Audit a decision made with ``check(record=False)``; count it as a violation if it is one.
+
+        ``violation=False`` for denials that are not the agent's doing (a
+        stale message delayed by the network).
+        """
+        self.audit.decision(d)
+        if violation and d.verdict is Verdict.DENY and d.enforced:
+            with self._lock:
+                self._record_violation(d.call.agent, d.reason)
 
     def _evaluate(self, call: ToolCall) -> tuple[Verdict, str, str]:
         if call.agent in self._locked_out:
