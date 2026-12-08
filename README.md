@@ -244,6 +244,41 @@ docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:0.4.0 .
 gcloud run services replace deploy/cloudrun/service.yaml --region REGION
 ```
 
+**MCP server as its own Cloud Run service.** If the server cannot run as a
+sidecar, deploy it with authentication required and let the gateway prove
+its identity:
+
+```bash
+interlock mcp-http --policy cell.toml --agent planner-01 \
+  --upstream https://robot-mcp-HASH-REGION.a.run.app/mcp --upstream-id-token
+```
+
+The gateway fetches a Google-signed ID token from the metadata server
+(audience: the upstream's origin URL, or `--upstream-audience` for a custom
+audience), caches it until 5 min before `exp`, and sends it as
+`X-Serverless-Authorization: Bearer ...`. Cloud Run checks that header
+instead of `Authorization` when both are present, so the client's own
+`Authorization` still reaches the server. A client-supplied
+`X-Serverless-Authorization` is replaced. No token, no request: the gateway
+answers `502`, audits `mcp_upstream_error`, and nothing reaches the
+upstream (so no fault, no E-stop). Only `https://` upstreams are accepted.
+
+The upstream now has a route of its own, so the "one way in" property
+depends on IAM:
+
+* Grant `roles/run.invoker` on the upstream to the gateway's service
+  account **only**. Anyone else with that role bypasses the interlock.
+* Optionally set the upstream's ingress to `internal` and send the
+  gateway's egress through the VPC (Direct VPC egress, all traffic, Private
+  Google Access). Requests from another Cloud Run service count as internal
+  only on that path.
+
+```bash
+gcloud run services add-iam-policy-binding robot-mcp --region REGION \
+  --member serviceAccount:GATEWAY_SA@PROJECT_ID.iam.gserviceaccount.com \
+  --role roles/run.invoker
+```
+
 ## Operating it: E-stop, lockouts, reload
 
 Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
@@ -420,6 +455,11 @@ costs one append and one SHA-256.
 * Lockouts and the E-stop are shared through a local file (one host) or a
   Firestore document (many hosts; propagation ≈ poll interval, 0.5 s by
   default). Rate windows and violation counters are per process.
+* In Firestore, each latch is one field and the last write to a field
+  wins. A lockout and a release of the *same* agent sent at the same
+  moment from two hosts (or an E-stop and a reset) end in whichever
+  landed last. Different agents never overwrite each other. Resets and
+  releases are operator actions: check `interlock status` after one.
 * Write one audit file per process. Two processes appending to the same
   file would interleave two hash chains.
 * One gateway = one agent identity (`--agent`). Run one gateway per agent
@@ -439,7 +479,7 @@ costs one append and one SHA-256.
 - [x] Gateway version, policy hash and operator id scheme in every chain
 - [x] Retention export with Object Lock, operator pseudonyms
 - [x] Path plausibility check (straight segment, pose age, in-flight target)
-- [ ] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
+- [x] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
 - [ ] ROS 2 adapter (gate `/cmd_vel`, action goals)
 - [ ] Policy export to OPA/Rego
 

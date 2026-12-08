@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Gateway → upstream auth on Cloud Run:** `mcp-http --upstream-id-token`
+  (and `--upstream-audience`) fetches a Google-signed ID token from the
+  metadata server, caches it until 5 min before `exp`, and sends it as
+  `X-Serverless-Authorization` so the client's `Authorization` passes
+  through unchanged. No token: `502`, nothing sent upstream. Stdlib only
+  (`idtoken.py`); `GCE_METADATA_HOST` overrides the host.
+- **COMPLIANCE.md:** retention periods in Annex III 1.2.1 verified against
+  the consolidated text (CELEX 02023R1230-20260727) and quoted; DE/EN
+  wording difference, statutory purpose limitation (also in the works
+  agreement template), storage location. Firestore last-write-wins per
+  field documented.
+
 ## 0.6.0
 
 - **Positioning:** README and new `COMPLIANCE.md` state plainly that this

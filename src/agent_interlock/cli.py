@@ -106,6 +106,13 @@ def _mcp_http(a: argparse.Namespace) -> int:
 
     listen = a.listen or (f"0.0.0.0:{os.environ['PORT']}" if "PORT" in os.environ else None)
     host, _, port = (listen or "127.0.0.1:8080").rpartition(":")
+    auth = None
+    if a.upstream_id_token or a.upstream_audience:
+        from .idtoken import IdTokenSource, audience_for
+
+        if not a.upstream.startswith("https://"):
+            raise SystemExit("--upstream-id-token needs an https:// upstream (bearer token)")
+        auth = IdTokenSource(a.upstream_audience or audience_for(a.upstream)).headers
     log = _audit_log(a.audit)
     il = Interlock(Policy.from_file(a.policy), audit=log, state_path=a.state)
     gw = HttpGateway(
@@ -115,6 +122,7 @@ def _mcp_http(a: argparse.Namespace) -> int:
         allowed_origins=a.allow_origin,
         max_body=a.max_body,
         timeout=a.timeout,
+        upstream_auth=auth,
     )
     serve_http(gw, host.strip("[]") or "127.0.0.1", int(port), policy_path=a.policy)
     return 0
@@ -270,6 +278,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     h.add_argument("--max-body", type=int, default=1 << 20, help="max request body in bytes")
     h.add_argument("--timeout", type=float, default=300.0, help="upstream socket timeout (s)")
+    h.add_argument(
+        "--upstream-id-token",
+        action="store_true",
+        help="send a Google-signed ID token (metadata server) in X-Serverless-Authorization; "
+        "for an upstream on Cloud Run that requires authentication",
+    )
+    h.add_argument(
+        "--upstream-audience",
+        default=None,
+        help="ID token audience (implies --upstream-id-token; default: upstream origin URL)",
+    )
     h.add_argument("--audit", default="interlock-audit.jsonl", help="audit file, or - for stdout")
     h.add_argument(
         "--state", default=None, help="shared latches: file path or firestore://coll/doc"

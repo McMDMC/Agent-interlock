@@ -1,9 +1,10 @@
 # Compliance notes
 
 Status: December 2026. This is engineering guidance, not legal advice.
-Check every legal reference below against the text in the Official
-Journal before you rely on it; items marked *unverified* could not be
-checked against the original.
+Retention periods in section 4 were checked against the consolidated
+text of Regulation (EU) 2023/1230 on EUR-Lex (CELEX 02023R1230-20260727,
+including corrigenda L 169/35 and L 2025/90297). Check again before you
+rely on them.
 
 ## 1. What agent-interlock is, and what it is not
 
@@ -69,15 +70,56 @@ the means to keep the machine inside its movement space under Annex III
 
 ## 4. Records
 
-| What the requirement asks for (paraphrase) | Source | Status of the source | What agent-interlock records |
+These obligations attach to the machine and its **safety-related control
+system** (layer 2). agent-interlock records are supplementary evidence for
+the agent path in front of it; they do not discharge layer 2's own
+recording duties.
+
+| Provision (Annex III) | What it requires | Period | What agent-interlock records |
 |---|---|---|---|
-| Evidence of legitimate or illegitimate intervention in safety-relevant software or its configuration | Annex III 1.1.9 | consistent across secondary sources; original text not read | Every policy load (`start`) and reload (`policy_reload`) with SHA-256, the gateway version, who reloaded (or `SIGHUP`) |
-| For machines with self-evolving behaviour: recording of the safety-related decision-making process, kept **one year** after collection | Annex III 1.2.1 | supported by EUR-Lex excerpts in search results | Every decision with verdict, rule, reason, arguments, operator |
-| Tracing log of interventions and of safety software versions uploaded after placing on the market, **five years** | Annex III 1.2.1 | *unverified*: one secondary source only | Same records as 1.1.9; export with `--profile 5y` if your assessment says it applies |
+| 1.1.9 | Evidence of legitimate or illegitimate intervention in safety-relevant software or its configuration | none stated | Every policy load (`start`) and reload (`policy_reload`) with SHA-256, the gateway version, who reloaded (or `SIGHUP`) |
+| 1.2.1 para. 2 (f) | Tracing log of data generated in connection with an intervention, and of safety software versions uploaded after placing on the market or putting into service | **5 years** after the upload | Same records as 1.1.9; export with `--profile 5y` |
+| 1.2.1 para. 3 (b) | Additionally, for fully or partially self-evolving behaviour: recording of the safety-related decision-making process | **1 year** after collection | Every decision with verdict, rule, reason, arguments, operator; export with `--profile 1y` |
+
+Wording, German version (consolidated text):
+
+> 1.2.1 Abs. 2 lit. f: „[…] das Rückverfolgungsprotokoll der Daten, das
+> im Zusammenhang mit einem Eingreifen generiert wurden, und der Versionen
+> der Sicherheitssoftware, die nach dem Inverkehrbringen oder der
+> Inbetriebnahme der Maschine oder des dazugehörigen Produkts hochgeladen
+> wurden, bis zu fünf Jahre nach dem Hochladen ausschließlich für den
+> Nachweis der Konformität der Maschine oder des dazugehörigen Produkts
+> mit diesem Anhang auf begründete Anforderung einer zuständigen
+> nationalen Behörde zugänglich ist."
+
+> 1.2.1 Abs. 3 lit. b: „[…] die Aufzeichnung von Daten über den
+> sicherheitsrelevanten Entscheidungsprozess für softwaregestützte
+> Sicherheitssysteme zur Gewährleistung der Sicherheitsfunktion,
+> einschließlich der Sicherheitsbauteile, nach dem Inverkehrbringen oder
+> der Inbetriebnahme der Maschine oder des dazugehörigen Produkts
+> aktiviert ist und diese Daten für ein Jahr nach ihrer Aufzeichnung
+> ausschließlich für den Nachweis der Konformität der Maschine oder des
+> dazugehörigen Produkts mit diesem Anhang auf begründetes Verlangen einer
+> zuständigen nationalen Behörde gespeichert werden;"
+
+Three details:
+
+* **DE vs. EN.** The German text says „bis zu fünf Jahre", the English
+  "for five years after such upload"; the corrigenda did not change this.
+  Common practice (and the DGUV Test FAQ) reads it as a full five years,
+  which is what `--profile 5y` keeps.
+* **Purpose limitation in the law itself.** Both provisions limit the
+  records to demonstrating conformity on a reasoned request of a
+  competent national authority. That supports a works agreement that
+  rules out any other use (template in section 5).
+* **Storage location.** The regulation prescribes none (DGUV Test FAQ on
+  1.2.1 (f)), so an export to external write-once storage (local WORM,
+  S3 Object Lock, MinIO on site) is permissible.
 
 Whether an agent built on a frozen (non-learning) model counts as
-"self-evolving behaviour" is an open question. Decide it in the risk
-assessment and pick the retention period accordingly.
+"self-evolving behaviour" (and so needs the 1-year decision record) is an
+open question. Decide it in the risk assessment; recording every decision
+costs little either way.
 
 **How records are kept**
 
@@ -116,8 +158,11 @@ Template clauses for a works agreement (German, to adapt with your works
 council and data protection officer):
 
 > **Zweck.** Das Protokoll dient ausschließlich dem Nachweis der
-> Maschinensicherheit und der Fehleranalyse. Eine Leistungs- oder
-> Verhaltenskontrolle der Beschäftigten findet nicht statt.
+> Konformität der Maschine gegenüber einer zuständigen nationalen Behörde
+> auf deren begründetes Verlangen (Verordnung (EU) 2023/1230, Anhang III
+> Nr. 1.2.1 Abs. 2 lit. f und Abs. 3 lit. b) sowie der Fehleranalyse nach
+> Störungen und Unfällen. Eine Leistungs- oder Verhaltenskontrolle der
+> Beschäftigten findet nicht statt.
 >
 > **Daten.** Protokolliert werden Zeitpunkt, Werkzeug, Parameter und
 > Entscheidung jedes Agentenbefehls sowie bei Freigaben, Quittierungen
@@ -129,7 +174,9 @@ council and data protection officer):
 > Anforderung, …] und nur im Vier-Augen-Prinzip mit [Betriebsrat]
 > zulässig; jede Aufdeckung wird dokumentiert.
 >
-> **Aufbewahrung.** [1 / 5] Jahre ab Erfassung, danach Löschung.
+> **Aufbewahrung.** Entscheidungsdaten 1 Jahr ab Aufzeichnung,
+> Eingriffs- und Versionsprotokolle 5 Jahre ab dem Hochladen, danach
+> Löschung.
 > Exporte werden schreibgeschützt am Standort [Ort] gespeichert.
 >
 > **Zugriff.** Lesezugriff haben [Rollen]. Auswertungen über einzelne
@@ -146,7 +193,9 @@ council and data protection officer):
 
 ## Sources
 
-* Regulation (EU) 2023/1230, EUR-Lex: <https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32023R1230>
+* Regulation (EU) 2023/1230, EUR-Lex: <https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32023R1230>;
+  consolidated version 27 July 2026: <https://eur-lex.europa.eu/legal-content/DE/TXT/?uri=CELEX:02023R1230-20260727>
+* DGUV Test, FAQ on the Machinery Regulation (Annex III 1.2.1)
 * Annex III summaries: [Cenitia](https://cenitia.com/library/machinery-regulation-transition),
   [sorena.io](https://www.sorena.io/artifacts/eu/machinery-regulation/software-and-cybersecurity-considerations)
 * Substantial modification and retrofit: [Ebner Stolz](https://www.ebnerstolz.de/de/unser-angebot/leistungen/rechtsberatung/produktsicherheit-und-produkthaftung/retrofit-refurbishment-second-life-maschinen-113696.html)
