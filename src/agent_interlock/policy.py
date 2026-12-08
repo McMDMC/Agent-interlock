@@ -201,43 +201,85 @@ class Policy:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Policy:
-        head = data.get("interlock", {})
+        # A misspelt key in a safety config must fail, not fall back to a default.
+        _known("policy", data, {"interlock", "tools", "ros2"})
+        head = _table("interlock", data.get("interlock", {}))
+        _known("interlock", head, _HEAD_KEYS)
         mode = head.get("mode", "enforce")
         if mode not in MODES:
             raise PolicyError(f"interlock.mode must be one of {MODES}, got {mode!r}")
         lockout_after = head.get("lockout_after", 3)
         if not isinstance(lockout_after, int) or lockout_after < 0:
             raise PolicyError("interlock.lockout_after must be an int >= 0 (0 disables lockout)")
+        window = head.get("violation_window_s", 300)
+        if not _is_number(window) or not math.isfinite(window) or window <= 0:
+            raise PolicyError("interlock.violation_window_s must be a number > 0")
+        for key in ("estop_blocks", "estop_on_fault"):
+            v = head.get(key, [])
+            if not isinstance(v, list) or not all(isinstance(c, str) for c in v):
+                raise PolicyError(f"interlock.{key} must be a list of tool classes")
         estop_blocks = frozenset(head.get("estop_blocks", ["actuate"]))
         if bad := estop_blocks - set(TOOL_CLASSES):
             raise PolicyError(f"interlock.estop_blocks has unknown classes {sorted(bad)}")
         estop_on_fault = frozenset(head.get("estop_on_fault", ["actuate"]))
         if bad := estop_on_fault - set(TOOL_CLASSES):
             raise PolicyError(f"interlock.estop_on_fault has unknown classes {sorted(bad)}")
-        tools = {name: _tool_rule(name, spec) for name, spec in data.get("tools", {}).items()}
+        tools = {
+            name: _tool_rule(name, _table(f"tools.{name}", spec))
+            for name, spec in _table("tools", data.get("tools", {})).items()
+        }
         return cls(
             mode=mode,
             lockout_after=lockout_after,
-            violation_window_s=float(head.get("violation_window_s", 300)),
+            violation_window_s=float(window),
             estop_blocks=estop_blocks,
             estop_on_fault=estop_on_fault,
             tools=tools,
         )
 
 
+_HEAD_KEYS = {"mode", "lockout_after", "violation_window_s", "estop_blocks", "estop_on_fault"}
+_TOOL_KEYS = {
+    "class", "params", "keepout", "rate", "require_approval", "strict", "agents", "trip", "path",
+}  # fmt: skip
+
+
+def _known(where: str, spec: dict[str, Any], keys: set[str]) -> None:
+    if extra := set(spec) - keys:
+        raise PolicyError(f"{where}: unknown keys {sorted(extra)}")
+
+
+def _table(where: str, v: Any) -> dict[str, Any]:
+    if not isinstance(v, dict):
+        raise PolicyError(f"{where} must be a table")
+    return v
+
+
+def _bool(where: str, spec: dict[str, Any], key: str, default: bool) -> bool:
+    v = spec.get(key, default)
+    if not isinstance(v, bool):  # "false" is a non-empty string, i.e. true
+        raise PolicyError(f"{where}.{key} must be true or false, got {v!r}")
+    return v
+
+
 def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
     where = f"tools.{name}"
+    _known(where, spec, _TOOL_KEYS)
     tool_class = spec.get("class")
     if tool_class not in TOOL_CLASSES:
         raise PolicyError(f"{where}.class must be one of {TOOL_CLASSES}, got {tool_class!r}")
 
     params = {
-        p: _param_rule(f"{where}.params.{p}", p, s) for p, s in spec.get("params", {}).items()
+        p: _param_rule(f"{where}.params.{p}", p, _table(f"{where}.params.{p}", s))
+        for p, s in _table(f"{where}.params", spec.get("params", {})).items()
     }
 
     keepout = []
-    for i, box in enumerate(spec.get("keepout", [])):
-        box = dict(box)
+    boxes = spec.get("keepout", [])
+    if not isinstance(boxes, list):
+        raise PolicyError(f"{where}.keepout must be an array of tables ([[{where}.keepout]])")
+    for i, box in enumerate(boxes):
+        box = dict(_table(f"{where}.keepout[{i}]", box))
         box_name = box.pop("name", f"zone{i}")
         bounds = {}
         for axis, rng in box.items():
@@ -259,7 +301,10 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
 
     rate = None
     if "rate" in spec:
-        r = spec["rate"]
+        r = _table(f"{where}.rate", spec["rate"])
+        _known(f"{where}.rate", r, {"max", "per_s"})
+        if not isinstance(r.get("max"), int) or isinstance(r.get("max"), bool):
+            raise PolicyError(f"{where}.rate.max must be an integer")
         try:
             rate = RateLimit(int(r["max"]), float(r["per_s"]))
         except (KeyError, TypeError, ValueError) as e:
@@ -278,8 +323,8 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
         params=params,
         keepout=tuple(keepout),
         rate=rate,
-        require_approval=bool(spec.get("require_approval", False)),
-        strict=bool(spec.get("strict", True)),
+        require_approval=_bool(where, spec, "require_approval", False),
+        strict=_bool(where, spec, "strict", True),
         agents=frozenset(agents) if agents is not None else None,
         trips=tuple(
             _trip(f"{where}.trip", i, t, params) for i, t in enumerate(spec.get("trip", []))
@@ -364,8 +409,20 @@ def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
     if ptype is not None and ptype not in ("number", "int", "string", "bool"):
         raise PolicyError(f"{where}.type must be number|int|string|bool")
     lo, hi = spec.get("min"), spec.get("max")
+    for k, v in (("min", lo), ("max", hi)):
+        if v is not None and (not _is_number(v) or not math.isfinite(v)):
+            raise PolicyError(f"{where}.{k} must be a finite number")
     if lo is not None and hi is not None and lo > hi:
         raise PolicyError(f"{where}: min {lo} > max {hi}")
+    if "enum" in spec and not (isinstance(spec["enum"], list) and spec["enum"]):
+        raise PolicyError(f"{where}.enum must be a non-empty list")
+    max_len = spec.get("max_len")
+    if max_len is not None and (
+        not isinstance(max_len, int) or isinstance(max_len, bool) or max_len < 0
+    ):
+        raise PolicyError(f"{where}.max_len must be an integer >= 0")
+    if "pattern" in spec and not isinstance(spec["pattern"], str):
+        raise PolicyError(f"{where}.pattern must be a string")
     try:
         pattern = re.compile(spec["pattern"]) if "pattern" in spec else None
     except re.error as e:
@@ -377,8 +434,8 @@ def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
         max=hi,
         enum=tuple(spec["enum"]) if "enum" in spec else None,
         pattern=pattern,
-        max_len=spec.get("max_len"),
-        required=bool(spec.get("required", True)),
+        max_len=max_len,
+        required=_bool(where, spec, "required", True),
     )
 
 

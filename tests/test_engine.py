@@ -434,3 +434,53 @@ def test_approval_never_overrides_a_violation():
     il.lockout("a1", operator="safety")
     ok = ToolCall("a1", "load_program", {"name": "pick_v2"})
     assert il.check(ok, Approval(True, "lead")).verdict is Verdict.LOCKOUT
+
+
+# ------------------------------------------------- strict policy parsing (1.0)
+
+
+@pytest.mark.parametrize(
+    "toml, why",
+    [
+        ("[interlok]\nmode = 'enforce'", "unknown keys"),  # misspelt section
+        ("[interlock]\nlockout_afer = 3", "unknown keys"),  # misspelt setting
+        ('[tools.t]\nclass = "actuate"\nrequire_aproval = true', "unknown keys"),
+        ('[tools.t]\nclass = "actuate"\nrequire_approval = "yes"', "true or false"),
+        ('[tools.t]\nclass = "actuate"\nstrict = "false"', "true or false"),
+        ('[tools.t]\nclass = "read"\nparams.p = { min = "0" }', "finite number"),
+        ('[tools.t]\nclass = "read"\nparams.p = { max = nan }', "finite number"),
+        ('[tools.t]\nclass = "read"\nparams.p = { required = 0 }', "true or false"),
+        ('[tools.t]\nclass = "read"\nparams.p = { enum = [] }', "non-empty list"),
+        ('[tools.t]\nclass = "read"\nparams.p = { max_len = -1 }', "max_len"),
+        ('[tools.t]\nclass = "read"\nparams.p = { pattern = 1 }', "pattern"),
+        ('[tools.t]\nclass = "read"\nrate = { max = 1.5, per_s = 1 }', "integer"),
+        ('[tools.t]\nclass = "read"\nrate = { max = 1, per_s = 1, burst = 2 }', "unknown keys"),
+        ('[tools.t]\nclass = "read"\nkeepout = { x = [0, 1] }', "array of tables"),
+        ("[interlock]\nviolation_window_s = -1", "violation_window_s"),
+        ('[interlock]\nestop_blocks = "actuate"', "list of tool classes"),
+        ("tools = 1", "must be a table"),
+    ],
+)
+def test_misspelt_or_mistyped_policy_fails_at_load(toml, why):
+    with pytest.raises(PolicyError, match=why):
+        Policy.from_toml(toml)
+
+
+def test_start_record_names_the_audit_format():
+    from agent_interlock.audit import FORMAT
+
+    il = Interlock(Policy.from_toml('[tools.t]\nclass = "read"'))
+    assert il.audit.records[0]["format"] == FORMAT == "agent-interlock-audit/1"
+
+
+def test_verify_audit_refuses_unknown_format(tmp_path, capsys):
+    from agent_interlock import cli
+    from agent_interlock.audit import AuditLog
+
+    log = tmp_path / "a.jsonl"
+    il = Interlock(Policy.from_toml('[tools.t]\nclass = "read"'), audit=AuditLog(log))
+    il.audit.close()
+    assert cli.main(["verify-audit", str(log)]) == 0
+    log.write_text(log.read_text().replace("agent-interlock-audit/1", "agent-interlock-audit/9"))
+    assert cli.main(["verify-audit", str(log)]) == 1
+    assert "unknown audit format" in capsys.readouterr().out

@@ -25,7 +25,9 @@ LLM agent ──tool_call──▶  INTERLOCK  ──allow──▶  tool / devi
                            └─▶ audit.jsonl (SHA-256 chain)
 ```
 
-Architecture diagrams (modules, check pipeline, MCP session): [docs/architecture.md](docs/architecture.md)
+Architecture diagrams (modules, check pipeline, MCP session): [docs/architecture.md](docs/architecture.md) ·
+What 1.x promises: [docs/stability.md](docs/stability.md) ·
+Reporting vulnerabilities: [SECURITY.md](SECURITY.md)
 
 ## Why
 
@@ -51,6 +53,19 @@ Inspired by the gateway pattern in Cisco's open-source
 trail). DefenseClaw governs software agents. This project focuses on
 physical-world envelopes. It is independent, shares no code with
 DefenseClaw and is not affiliated with Cisco.
+
+## Install
+
+Not on PyPI. **The name `agent-interlock` on PyPI belongs to an unrelated
+project; `pip install agent-interlock` does not install this one.** Install
+from a tagged release, optionally with extras (`gcp`, `s3`, `adk`, `mcp`):
+
+```bash
+pip install "agent-interlock[gcp] @ git+https://github.com/McMDMC/Agent-interlock@v1.0.0"
+# or the wheel from the GitHub release, after checking it:
+gh attestation verify agent_interlock-1.0.0-py3-none-any.whl --repo McMDMC/Agent-interlock
+pip install agent_interlock-1.0.0-py3-none-any.whl
+```
 
 ## Quickstart
 
@@ -240,7 +255,7 @@ Run IAM. Latches live in Firestore, so the service can scale out and still
 has one E-stop: give the service account `roles/datastore.user`.
 
 ```bash
-docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:0.4.0 .
+docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:1.0.0 .
 gcloud run services replace deploy/cloudrun/service.yaml --region REGION
 ```
 
@@ -283,7 +298,7 @@ gcloud run services add-iam-policy-binding robot-mcp --region REGION \
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-pip install agent-interlock
+pip install "agent-interlock @ git+https://github.com/McMDMC/Agent-interlock@v1.0.0"
 interlock ros2 --policy policies/amr_ros2.toml --check-only   # validate, no ROS needed
 interlock ros2 --policy policies/amr_ros2.toml --state latch.json --audit audit.jsonl
 ```
@@ -366,7 +381,7 @@ Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
 **Across hosts (Firestore).** `--state firestore://latches/cell-1` (or
 `store=open_store("firestore://...")` in Python) puts the latches in one
 Firestore document. Every gateway and Cloud Run instance on that document
-is one E-stop domain. Install with `pip install "agent-interlock[gcp]"`;
+is one E-stop domain. Install with the `gcp` extra (see Install);
 credentials come from ADC, the project from the environment or
 `?project=...&database=...` in the URL.
 

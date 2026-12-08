@@ -1,6 +1,6 @@
 # Architecture
 
-Four views of the codebase (v0.3.0). GitHub renders these diagrams inline.
+Four views of the codebase (v1.0.0). GitHub renders these diagrams inline.
 
 ## 1. Modules and how they connect
 

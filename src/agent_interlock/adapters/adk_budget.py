@@ -76,7 +76,7 @@ def BudgetPlugin(  # noqa: N802
     name: str = "agent_interlock_budget",
     on_missing_usage: str = "trip",
 ):
-    """Build an ADK plugin instance. Requires ``pip install agent-interlock[adk]``."""
+    """Build an ADK plugin instance. Requires the ``adk`` extra (see README, Install)."""
     if on_missing_usage not in ("trip", "ignore"):
         raise ValueError("on_missing_usage must be 'trip' or 'ignore'")
     from google.adk.models.llm_response import LlmResponse
