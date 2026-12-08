@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agent-interlock"
+name = "mcm-agent-interlock"
 dynamic = ["version"]
 description = "Deterministic gate for AI agent tool calls (MCP, ADK, ROS 2): policy envelope, fail-closed, lockout, E-stop latch, tamper-evident audit trail. Not a safety component."
 readme = "README.md"
