@@ -12,6 +12,7 @@ flowchart TB
         ADKAgent["Google ADK agent"]
         MCPClient["MCP client<br/>(Claude Code, Gemini CLI, ...)"]
         PyCode["Plain Python code"]
+        ROSAgent["ROS 2 agent<br/>/agent/cmd_vel · /agent/... action"]
         Operator["Operator shell"]
     end
 
@@ -21,6 +22,7 @@ flowchart TB
         http["mcp_http.py<br/>HttpGateway (Streamable HTTP)"]
         idtoken["idtoken.py<br/>Cloud Run ID token (optional)"]
         guard["guard.py<br/>@guarded"]
+        ros2["adapters/ros2.py + ros2_node.py<br/>VelocityGate · ActionGate"]
         cli["cli.py<br/>interlock ..."]
     end
 
@@ -50,11 +52,13 @@ flowchart TB
     http -->|--upstream-id-token| idtoken
     idtoken -->|identity?audience=| metadata[("metadata server")]
     PyCode --> guard
+    ROSAgent --> ros2
     Operator --> cli
 
     adk --> engine
     gw --> engine
     guard --> engine
+    ros2 --> engine
     cli -->|validate · check · bench · mcp-proxy · mcp-http| engine
     cli -->|estop · reset · release · status| state
 
@@ -75,6 +79,7 @@ flowchart TB
     http -->|only if allowed| server
     adk -->|only if allowed| server
     guard -->|only if allowed| server
+    ros2 -->|only if allowed · stop burst · cancel on latch| server
 ```
 
 ## 2. What `check()` does, in order
@@ -211,6 +216,8 @@ sequenceDiagram
 | `src/agent_interlock/state_firestore.py` | `FirestoreLatchStore`: latches shared across hosts, background poll, fail safe when unreachable |
 | `src/agent_interlock/mcp_gateway.py` | MCP protocol logic + stdio proxy: gates `tools/call`, filters `tools/list`, trips on results |
 | `src/agent_interlock/mcp_http.py` | Streamable HTTP reverse proxy: header/body validation, JSON + SSE relay |
+| `src/agent_interlock/adapters/ros2.py` | ROS 2 decision logic without rclpy: `[ros2]` config, velocity gate (dead man, stop burst, episodes), action gate |
+| `src/agent_interlock/adapters/ros2_node.py` | rclpy node: velocity topics, action proxy with feedback relay, cancel on latch and shutdown |
 | `src/agent_interlock/idtoken.py` | Google-signed ID token from the metadata server, cached, sent as `X-Serverless-Authorization` |
 | `src/agent_interlock/adapters/adk.py` | Google ADK plugin and callback |
 | `src/agent_interlock/guard.py` | `@guarded` decorator for any Python callable |

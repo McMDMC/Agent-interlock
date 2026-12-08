@@ -279,6 +279,79 @@ gcloud run services add-iam-policy-binding robot-mcp --region REGION \
   --role roles/run.invoker
 ```
 
+### ROS 2: velocity and action goals (Jazzy, Lyrical)
+
+```bash
+source /opt/ros/jazzy/setup.bash
+pip install agent-interlock
+interlock ros2 --policy policies/amr_ros2.toml --check-only   # validate, no ROS needed
+interlock ros2 --policy policies/amr_ros2.toml --state latch.json --audit audit.jsonl
+```
+
+The agent publishes on `/agent/cmd_vel` and sends goals to
+`/agent/navigate_to_pose`. The interlock forwards what the policy allows
+to `/cmd_vel` and `/navigate_to_pose`. Routing lives in the `[ros2]` table
+of the policy file, so it is covered by the policy hash in the audit log:
+
+```toml
+[tools.drive.params]                      # every Twist field not listed must be 0
+linear_x = { type = "number", min = -0.3, max = 1.0 }
+angular_z = { type = "number", min = -0.8, max = 0.8 }
+
+[ros2]
+agent = "nav-agent"
+
+[[ros2.velocity]]
+tool = "drive"
+input = "/agent/cmd_vel"
+output = "/cmd_vel"
+output_stamped = true                     # ros2_control takes TwistStamped
+timeout_s = 0.5                           # dead man
+stop_hold_s = 0.5                         # zero velocity after every stop
+
+[[ros2.action]]
+tool = "navigate"
+type = "nav2_msgs/action/NavigateToPose"
+input = "/agent/navigate_to_pose"
+output = "/navigate_to_pose"
+args = { x = "pose.pose.position.x", y = "pose.pose.position.y", frame = "pose.header.frame_id" }
+```
+
+Behaviour, chosen the way a drive enable is wired:
+
+| Situation | What the interlock does |
+|---|---|
+| Command inside the envelope | Forwarded unchanged |
+| Out of range, NaN, undeclared non-zero field (a diff drive asked to strafe) | Refused, zero velocity for `stop_hold_s`. **Never clamped**: the agent must see that it asked for too much. |
+| No command for `timeout_s` | Dead man: zero velocity |
+| Stamped command older than `max_age_s` (or from the future) | Refused, stop; not counted against the agent |
+| E-stop or lockout latched (here, on another host, from the PLC via `interlock estop`) | Moving robot is stopped on the next check tick, without waiting for a command; running goals are cancelled upstream |
+| Goal outside the envelope or keep-out zone, or a mapped field missing | Rejected; never reaches the action server |
+| Goal needs approval (`require_approval`) | Rejected (no approval channel on ROS actions yet) |
+| Agent cancels a goal | Always forwarded, even when locked out. Stopping is never gated. |
+| Goal sent, no result in `result_timeout_s`, or the server vanishes | Fault: cancel upstream, E-stop for `estop_on_fault` classes |
+| Interlock shuts down | Zero velocity, running goals cancelled |
+
+`cmd_vel` runs at 20-50 Hz. The audit log gets one record per *episode*
+(state change), plus how many messages and how long the previous state
+lasted and the peak value of each field. One out-of-range burst is one
+violation, so `lockout_after = 3` means three episodes, not three
+messages. The input subscription keeps only the newest message (depth 1,
+reliable): a queued command is a stale command.
+
+**The agent must not reach `/cmd_vel` or the real action server.** Run it
+in its own SROS2 enclave whose permissions allow publishing the
+`/agent/...` topics only (DDS access control, default deny). Without that,
+the interlock is a suggestion. If the interlock process is killed, the
+drive controller's own command timeout stops the base, but a running
+navigation goal continues: supervise the process (systemd, launch with
+`respawn = false` and a shutdown handler) and keep the safety scanners in
+charge of people.
+
+Tested against rclpy on `ros:jazzy-ros-base` and `ros:lyrical-ros-base`
+in CI (`tests/test_ros2_node.py`), decision logic without ROS in
+`tests/test_ros2.py`.
+
 ## Operating it: E-stop, lockouts, reload
 
 Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
@@ -416,6 +489,7 @@ interlock verify-audit audit.jsonl
 interlock bench    policies/robot_cell.toml --tool move_arm --args '{"x":0.1,"y":0.1,"z":0.4,"speed":0.1}'
 interlock mcp-proxy --policy ... -- <server command>
 interlock mcp-http  --policy ... --upstream http://127.0.0.1:8081/mcp
+interlock ros2      --policy policies/amr_ros2.toml [--check-only] [-- --ros-args ...]
 interlock estop | reset | release | status --state latch.json
 interlock audit-export audit.jsonl --out DIR --profile 1y|5y [--s3 s3://bucket/prefix]
 interlock verify-export DIR/<segment>.manifest.json
@@ -466,6 +540,11 @@ costs one append and one SHA-256.
   if they need different rules.
 * Trips run on final `tools/call` results. A result that arrives through
   the tasks extension (`tasks/result`) is not evaluated yet.
+* ROS 2: velocity and action goals only (no services, no joint
+  trajectories via topics yet). Goal arguments are checked when the goal
+  is sent, not along the planned path; Nav2 decides the path. Keep-out
+  zones for navigation also belong in Nav2's keepout filter and, for
+  people, in the scanner fields.
 
 ## Roadmap
 
@@ -480,7 +559,7 @@ costs one append and one SHA-256.
 - [x] Retention export with Object Lock, operator pseudonyms
 - [x] Path plausibility check (straight segment, pose age, in-flight target)
 - [x] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
-- [ ] ROS 2 adapter (gate `/cmd_vel`, action goals)
+- [x] ROS 2 adapter (gate `/cmd_vel`, action goals)
 - [ ] Policy export to OPA/Rego
 
 ## License

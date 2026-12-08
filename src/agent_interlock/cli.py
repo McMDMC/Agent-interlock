@@ -128,6 +128,34 @@ def _mcp_http(a: argparse.Namespace) -> int:
     return 0
 
 
+def _ros2(a: argparse.Namespace) -> int:
+    from .adapters.ros2 import load_config
+
+    try:
+        policy = Policy.from_file(a.policy)
+        cfg = load_config(a.policy, policy)  # validate before anything touches ROS
+    except (PolicyError, OSError, ValueError) as e:
+        print(f"INVALID: {e}", file=sys.stderr)
+        return 1
+    if a.check_only:
+        print(
+            f"ok: agent {cfg.agent!r}, {len(cfg.velocity)} velocity route(s), "
+            f"{len(cfg.actions)} action route(s), policy sha256 {policy.digest[:12]}"
+        )
+        return 0
+    try:
+        import rclpy  # noqa: F401
+    except ImportError:
+        print("rclpy not found: source a ROS 2 environment (Jazzy or newer)", file=sys.stderr)
+        return 1
+    from .adapters.ros2_node import run
+
+    il = Interlock(policy, audit=_audit_log(a.audit), state_path=a.state)
+    ros_args = a.ros_args[1:] if a.ros_args[:1] == ["--"] else a.ros_args
+    run(il, cfg, ros_args)
+    return 0
+
+
 def _latch_op(a: argparse.Namespace) -> int:
     store = open_store(a.state)
     log = _audit_log(a.audit) if a.audit else None
@@ -295,6 +323,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     h.add_argument("--show-all", action="store_true", help="don't hide tools missing from policy")
     h.set_defaults(fn=_mcp_http)
+
+    r = sub.add_parser("ros2", help="gate ROS 2 velocity topics and action goals ([ros2] table)")
+    r.add_argument("--policy", required=True, help="policy file with [tools] and [ros2]")
+    r.add_argument("--audit", default="interlock-audit.jsonl", help="audit file, or - for stdout")
+    r.add_argument(
+        "--state", default=None, help="shared latches: file path or firestore://coll/doc"
+    )
+    r.add_argument("--check-only", action="store_true", help="validate the config, don't start")
+    r.add_argument("ros_args", nargs=argparse.REMAINDER, help="-- --ros-args ... for rclpy")
+    r.set_defaults(fn=_ros2)
 
     for name, helptext in (
         ("status", "show latched E-stop and lockouts"),

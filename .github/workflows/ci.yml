@@ -25,6 +25,7 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: pytest -q
       - run: interlock validate policies/robot_cell.toml
+      - run: interlock ros2 --policy policies/amr_ros2.toml --check-only
       - run: python examples/robot_cell_demo.py
       - run: interlock bench policies/robot_cell.toml --tool move_arm --args '{"x":0.1,"y":0.1,"z":0.4,"speed":0.1}'
 
@@ -47,6 +48,34 @@ jobs:
           for i in $(seq 1 60); do curl -s "$FIRESTORE_EMULATOR_HOST" >/dev/null && exit 0; sleep 1; done
           docker logs fs; exit 1
       - run: pytest -q tests/test_state_firestore.py -rs
+
+  ros2:
+    # The rclpy node against real ROS 2 (both current LTS releases).
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [jazzy, lyrical]
+    container: ros:${{ matrix.distro }}-ros-base
+    env:
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      # ROS installs pytest plugins (launch_testing) that take over collection.
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-pip python3-pytest \
+            ros-${{ matrix.distro }}-example-interfaces
+      - run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          pip install --break-system-packages --no-deps -e .
+          python3 -c "import rclpy, example_interfaces"  # the node tests must not skip
+          python3 -m pytest -q -rs tests/test_ros2.py tests/test_ros2_node.py
+          interlock ros2 --policy policies/amr_ros2.toml --check-only
 
   image:
     runs-on: ubuntu-latest
