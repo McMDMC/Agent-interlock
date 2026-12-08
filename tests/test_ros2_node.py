@@ -161,7 +161,8 @@ def test_velocity_passes_refuses_and_dead_man(rig):
     rules = [r["rule"] for r in il.audit.records if r["kind"] == "decision"]
     assert rules.count("param:linear_x") == 1  # one episode, one record
 
-    assert eventually(lambda: (0.2, 0.1) in h.got[n:], every=lambda: h.twist(0.2, 0.1))
+    # a fresh value: late copies of (0.2, 0.1) from the first phase must not count
+    assert eventually(lambda: (0.25, 0.1) in h.got[n:], every=lambda: h.twist(0.25, 0.1))
     m = len(h.got)
     time.sleep(0.6)  # agent goes quiet: dead man
     assert (0.0, 0.0) in h.got[m:]
