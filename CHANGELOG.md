@@ -10,6 +10,8 @@
 - Release workflow publishes the attested wheel and sdist from the GitHub
   release to PyPI via Trusted Publishing (OIDC, environment `pypi`, no API
   token stored).
+- Release workflow fills in a release that was already created by hand in
+  the web UI instead of failing with "already exists".
 
 ## 1.0.0 (2026-12-08)
 
