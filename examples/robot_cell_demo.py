@@ -1,15 +1,19 @@
 """Walk-through: an agent driving a simulated robot cell through the interlock.
 
-Run:  python examples/robot_cell_demo.py
+Run:  python examples/robot_cell_demo.py [audit.jsonl]
 No LLM needed; the "agent" is a scripted list of tool calls, some of them bad.
+With a path, the hash-chained audit log is written there (check it with
+`interlock verify-audit`); without, it stays in memory.
 """
 
+import sys
 from pathlib import Path
 
 from agent_interlock import AuditLog, Interlock, InterlockBlocked, guarded, verify
+from agent_interlock.audit import load
 
 ROOT = Path(__file__).resolve().parent.parent
-audit = AuditLog()  # in memory; pass a path for a JSONL file
+audit = AuditLog(sys.argv[1] if len(sys.argv) > 1 else None)
 il = Interlock.from_file(ROOT / "policies" / "robot_cell.toml", audit=audit)
 AGENT = "planner-01"
 
@@ -56,5 +60,6 @@ attempt("read force/torque", read_sensor, "force_torque")
 il.reset_estop(operator="m.mcmorris")
 attempt("move after reset", move_arm, 0.0, 0.0, 0.5, 0.1)
 
-ok, bad = verify(audit.records)
-print(f"\nAudit: {len(audit.records)} records, hash chain {'OK' if ok else f'BROKEN at {bad}'}")
+records = load(sys.argv[1]) if len(sys.argv) > 1 else audit.records
+ok, bad = verify(records)
+print(f"\nAudit: {len(records)} records, hash chain {'OK' if ok else f'BROKEN at {bad}'}")
