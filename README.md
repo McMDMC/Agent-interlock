@@ -56,16 +56,23 @@ DefenseClaw and is not affiliated with Cisco.
 
 ## Install
 
-Not on PyPI. **The name `agent-interlock` on PyPI belongs to an unrelated
-project; `pip install agent-interlock` does not install this one.** Install
-from a tagged release, optionally with extras (`gcp`, `s3`, `adk`, `mcp`):
+On PyPI as **`mcm-agent-interlock`** from 1.0.1. The import name stays
+`agent_interlock` and the CLI stays `interlock`. **The name `agent-interlock`
+on PyPI belongs to an unrelated project; `pip install agent-interlock` does
+not install this one.** Extras: `gcp`, `s3`, `adk`, `mcp`.
 
 ```bash
-pip install "agent-interlock[gcp] @ git+https://github.com/McMDMC/Agent-interlock@v1.0.0"
+pip install "mcm-agent-interlock[gcp]"
+# or from a tagged release:
+pip install "mcm-agent-interlock[gcp] @ git+https://github.com/McMDMC/Agent-interlock@v1.0.1"
 # or the wheel from the GitHub release, after checking it:
-gh attestation verify agent_interlock-1.0.0-py3-none-any.whl --repo McMDMC/Agent-interlock
-pip install agent_interlock-1.0.0-py3-none-any.whl
+gh attestation verify mcm_agent_interlock-1.0.1-py3-none-any.whl --repo McMDMC/Agent-interlock
+pip install mcm_agent_interlock-1.0.1-py3-none-any.whl
 ```
+
+1.0.0 was published under the distribution name `agent-interlock` (GitHub
+release only). Upgrading from it: `pip uninstall agent-interlock`, then
+install `mcm-agent-interlock`.
 
 ## Quickstart
 
@@ -298,7 +305,7 @@ gcloud run services add-iam-policy-binding robot-mcp --region REGION \
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-pip install "agent-interlock @ git+https://github.com/McMDMC/Agent-interlock@v1.0.0"
+pip install mcm-agent-interlock
 interlock ros2 --policy policies/amr_ros2.toml --check-only   # validate, no ROS needed
 interlock ros2 --policy policies/amr_ros2.toml --state latch.json --audit audit.jsonl
 ```

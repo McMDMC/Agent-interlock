@@ -3,7 +3,8 @@ name: release
 # Push a tag vX.Y.Z that matches src/agent_interlock/_version.py and has a
 # CHANGELOG section. Builds sdist + wheel, runs the checks, signs build
 # provenance (Sigstore, verifiable with `gh attestation verify`) and creates
-# the GitHub release with SHA256SUMS. Publishing to PyPI is not automated.
+# the GitHub release with SHA256SUMS. The pypi job then uploads exactly those
+# files to PyPI as mcm-agent-interlock via Trusted Publishing (no token).
 on:
   push:
     tags: ["v*.*.*"]
@@ -34,13 +35,34 @@ jobs:
       - run: pip install build -e ".[dev]"
       - run: ruff check . && ruff format --check . && pytest -q
       - run: python -m build
-      - run: cd dist && sha256sum agent_interlock-* > SHA256SUMS && cat SHA256SUMS
+      - run: cd dist && sha256sum mcm_agent_interlock-* > SHA256SUMS && cat SHA256SUMS
       - uses: actions/attest@v4
         with:
-          subject-path: dist/agent_interlock-*
+          subject-path: dist/mcm_agent_interlock-*
       - name: create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "agent-interlock $VERSION" --notes-file notes.md --verify-tag
+            --title "mcm-agent-interlock $VERSION" --notes-file notes.md --verify-tag
+
+  pypi:
+    # Uploads the files the release job built, checked against SHA256SUMS,
+    # so PyPI gets byte-identical artifacts to the attested GitHub release.
+    # Needs a Trusted Publisher on pypi.org: project mcm-agent-interlock,
+    # owner McMDMC, repo Agent-interlock, workflow release.yml, environment pypi.
+    needs: release
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write          # mandatory for Trusted Publishing
+    steps:
+      - name: download release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'mcm_agent_interlock-*' --pattern SHA256SUMS --dir dist
+          cd dist && sha256sum -c SHA256SUMS && rm SHA256SUMS && ls -l
+      - uses: pypa/gh-action-pypi-publish@release/v1
