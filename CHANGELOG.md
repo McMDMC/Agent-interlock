@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.1
+
+- **Distribution renamed to `mcm-agent-interlock` and published to PyPI.**
+  The name `agent-interlock` on PyPI belongs to an unrelated project. The
+  import name (`agent_interlock`), CLI (`interlock`), policy and audit
+  formats are unchanged. Coming from 1.0.0: `pip uninstall agent-interlock`
+  first, both distributions install the same package directory.
+- Release workflow publishes the attested wheel and sdist from the GitHub
+  release to PyPI via Trusted Publishing (OIDC, environment `pypi`, no API
+  token stored).
+
 ## 1.0.0 (2026-12-08)
 
 First stable release. From here on the policy format, audit format, CLI
