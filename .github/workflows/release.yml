@@ -42,9 +42,17 @@ jobs:
       - name: create release
         env:
           GH_TOKEN: ${{ github.token }}
+        # A release made by hand in the web UI (which also creates the tag)
+        # is filled in instead of failing with "already exists".
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "mcm-agent-interlock $VERSION" --notes-file notes.md --verify-tag
+          title="mcm-agent-interlock $VERSION"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "$title" --notes-file notes.md --verify-tag
+          fi
 
   pypi:
     # Uploads the files the release job built, checked against SHA256SUMS,
