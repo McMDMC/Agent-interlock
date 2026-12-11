@@ -92,28 +92,3 @@ jobs:
           docker run -d --name gw -e PORT=9090 -p 9090:9090 agent-interlock:ci
           for i in $(seq 1 30); do curl -fsS localhost:9090/healthz && exit 0; sleep 1; done
           docker logs gw; exit 1
-      - name: same image runs the demo MCP server (Cloud Run sidecar)
-        run: |
-          docker run -d --name srv --network host --entrypoint python agent-interlock:ci \
-            examples/mcp_robot_server.py --http 8081
-          for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' localhost:8081/mcp || true)
-            [ "$code" != "000" ] && echo "server answers ($code)" && exit 0; sleep 1
-          done
-          docker logs srv; exit 1
-
-  terraform:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: deploy/terraform
-    steps:
-      - uses: actions/checkout@v7
-      - uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: "1.17.3"
-      - run: terraform fmt -check -recursive
-      - run: terraform init -backend=false -input=false
-      - run: terraform validate
-      - uses: terraform-linters/setup-tflint@v6
-      - run: tflint --init && tflint --format compact

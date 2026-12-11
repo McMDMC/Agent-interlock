@@ -93,7 +93,7 @@ HTTP, both in 2026-07-28 mode and in legacy session mode
 (`tests/test_mcp_sdk_interop.py`). Header smuggling cases are in
 `tests/test_mcp_http.py`.
 
-**Cloud Run:** [deploy/terraform](../deploy/terraform/README.md) sets up the whole thing (service, IAM, Firestore, keyless deploys, alerts, budget). `deploy/cloudrun/service.yaml` is the same service as plain YAML. It runs the gateway as the
+**Cloud Run:** `deploy/cloudrun/service.yaml` runs the gateway as the
 ingress container and the MCP server as a sidecar on `127.0.0.1:8081`. The
 server has no route of its own, so every call goes through the interlock.
 The policy is mounted from Secret Manager. Callers authenticate with Cloud
