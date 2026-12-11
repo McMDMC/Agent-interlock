@@ -120,10 +120,6 @@ def move_arm(x: float, y: float, z: float, speed: float): ...
 | Any MCP client and server | Gateway over stdio or Streamable HTTP, Cloud Run deployment, ID-token auth to the upstream | [docs/mcp.md](docs/mcp.md) |
 | ROS 2 (Jazzy, Lyrical) | Node between the agent and `/cmd_vel` and action servers | [docs/ros2.md](docs/ros2.md) |
 
-Deploying it on Google Cloud with Terraform (Cloud Run, keyless deploys
-from GitHub Actions, alerts on E-stop and lockout, budget with a kill
-switch): [deploy/terraform](deploy/terraform/README.md).
-
 Running it (E-stop, lockouts, reload, audit export, Firestore latches):
 [docs/operations.md](docs/operations.md). Policy format and CLI:
 [docs/policy.md](docs/policy.md). Architecture diagrams:
@@ -195,7 +191,6 @@ costs one append and one SHA-256.
 - [x] Path plausibility check (straight segment, pose age, in-flight target)
 - [x] Gateway → upstream service-to-service auth (Cloud Run ID tokens)
 - [x] ROS 2 adapter (gate `/cmd_vel`, action goals)
-- [x] Terraform deployment for Google Cloud with keyless CI deploys, alerts and a budget kill switch
 - [ ] Policy export to OPA/Rego
 
 ## License
