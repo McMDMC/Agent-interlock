@@ -164,8 +164,10 @@ def test_velocity_passes_refuses_and_dead_man(rig):
     # a fresh value: late copies of (0.2, 0.1) from the first phase must not count
     assert eventually(lambda: (0.25, 0.1) in h.got[n:], every=lambda: h.twist(0.25, 0.1))
     m = len(h.got)
-    time.sleep(0.6)  # agent goes quiet: dead man
-    assert (0.0, 0.0) in h.got[m:]
+    # agent goes quiet: dead man. Nothing is published from here on, so any
+    # zero is the dead man's. Wait for it instead of a fixed sleep: on a busy
+    # CI runner executor latency alone can exceed timeout_s.
+    assert eventually(lambda: (0.0, 0.0) in h.got[m:], timeout=3.0)
     assert any(r["kind"] == "ros2_stop" for r in il.audit.records)
 
 

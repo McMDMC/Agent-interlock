@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- README cut down to an overview with a demo GIF; the integration guides
+  moved to `docs/adk.md`, `docs/mcp.md`, `docs/ros2.md`,
+  `docs/operations.md` and `docs/policy.md` (content unchanged).
+- `examples/robot_cell_demo.py` takes an optional audit log path.
+- `docs/demo/make_demo.py` renders the GIF from real command output.
+- `deploy/terraform`: Cloud Run gateway with the demo MCP server as a
+  sidecar, Firestore latches, policy in Secret Manager, Workload Identity
+  Federation for keyless deploys (`.github/workflows/deploy.yml`, manual
+  only), log-based metrics and alerts for E-stop, lockout and tool faults,
+  a dashboard, and a budget with an optional kill switch that unlinks
+  billing. Validated in CI with `terraform validate` and `tflint`.
+- The container image includes the `mcp` extra and `examples/`, so the
+  same image runs the gateway and the demo server.
+
 ## 1.0.1
 
 - **Distribution renamed to `mcm-agent-interlock` and published to PyPI.**
