@@ -1,13 +1,17 @@
 """Tamper-evident audit trail.
 
-Every record carries the SHA-256 of the previous record, so editing or
-deleting a line anywhere breaks the chain from that point on. This is
-tamper-evident, not tamper-proof: ship the log off the box (Cloud Logging,
-a WORM bucket) if an attacker could rewrite the whole file.
+Every record carries the SHA-256 of the previous record, so editing a line,
+or deleting one from the start or the middle, breaks the chain from that
+point on. Two things the file alone cannot show: that the *last* lines were
+cut off, and that someone rewrote the whole file. This is tamper-evident,
+not tamper-proof: ship the log off the box (Cloud Logging, a WORM bucket)
+or export it regularly (``interlock audit-export``), so the hash of the last
+record is known somewhere else.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -28,6 +32,10 @@ FORMAT = "agent-interlock-audit/1"
 def _digest(prev: str, body: dict[str, Any]) -> str:
     payload = prev + json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class AuditLog:
@@ -58,10 +66,12 @@ class AuditLog:
         if stream is not None:
             self._file: IO[str] | None = stream
             return
+        torn = None
         if self.path and self.path.exists():
+            torn = self._set_torn_line_aside()
             # Resume the chain from the last line of an existing log.
             last = None
-            with self.path.open() as f:
+            with self.path.open(encoding="utf-8") as f:
                 for line in f:
                     if line.strip():
                         last = line
@@ -69,6 +79,30 @@ class AuditLog:
                 self._prev = json.loads(last)["hash"]
         # Line-buffered: each record reaches the OS as soon as it is written.
         self._file = self.path.open("a", buffering=1, encoding="utf-8") if self.path else None
+        if torn is not None:
+            self.event("audit_torn", **torn)
+
+    def _set_torn_line_aside(self) -> dict[str, Any] | None:
+        """A crash or power cut can leave half a record at the end of the log.
+
+        It was never a complete record, so it is moved (not deleted) to
+        ``<log>.torn-<time>`` and the chain goes on from the last complete
+        one. The move is itself recorded. Without this the gateway would not
+        start again after a power cut.
+        """
+        assert self.path is not None
+        raw = self.path.read_bytes()
+        end = raw.rfind(b"\n") + 1
+        tail = raw[end:]
+        if not tail.strip():
+            return None
+        aside = self.path.with_name(f"{self.path.name}.torn-{time.time_ns()}")
+        with aside.open("xb") as f:
+            f.write(tail)
+            f.flush()
+            os.fsync(f.fileno())
+        os.truncate(self.path, end)
+        return {"moved_to": aside.name, "bytes": len(tail), "sha256": _sha256(tail)}
 
     # ------------------------------------------------------------ operators
 
@@ -104,14 +138,32 @@ class AuditLog:
         body = {"ts": time.time(), "kind": kind, **fields}
         with self._lock:
             record = {**body, "prev": self._prev, "hash": _digest(self._prev, body)}
-            self._prev = record["hash"]
             if self._file:
-                self._file.write(json.dumps(record, default=str) + "\n")
-                if self._stream is not None:
-                    self._file.flush()
+                self._write(json.dumps(record, default=str) + "\n")
             else:
                 self.records.append(record)
+            self._prev = record["hash"]  # only once it is written: a full disk must not fork it
         return record
+
+    def _write(self, line: str) -> None:
+        assert self._file is not None
+        if self._stream is not None:
+            self._file.write(line)
+            self._file.flush()
+            return
+        assert self.path is not None
+        size = os.stat(self.path).st_size
+        try:
+            self._file.write(line)
+            self._file.flush()
+        except OSError:
+            # Half a record may be on disk and the rest in the buffer. Drop both,
+            # so the next record that fits continues the chain.
+            with contextlib.suppress(OSError):
+                self._file.close()
+            os.truncate(self.path, size)
+            self._file = self.path.open("a", buffering=1, encoding="utf-8")
+            raise
 
     def close(self) -> None:
         if self._file and self._stream is None:
@@ -119,7 +171,9 @@ class AuditLog:
         self._file = None
 
     def decision(self, d: Decision) -> dict[str, Any]:
-        extra = {"operator": d.operator} if d.operator is not None else {}
+        extra: dict[str, Any] = {"operator": d.operator} if d.operator is not None else {}
+        if d.signals:
+            extra["signals"] = d.signals
         return self.event(
             "decision",
             agent=d.call.agent,

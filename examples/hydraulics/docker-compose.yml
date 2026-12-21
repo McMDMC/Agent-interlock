@@ -1,0 +1,54 @@
+# The agent sits in the IT network and reaches one thing: the gateway.
+# Station and MCP server sit in the OT network, which has no way out.
+#
+#   docker compose up -d --build
+#   docker compose run --rm agent read_station '{"station": "HP-01"}'
+#   docker compose run --rm agent reset_fault '{"station": "HP-01"}'       -> on hold
+#   docker compose exec gateway interlock permit list --permits /data/permits.json
+#   docker compose exec gateway interlock permit approve P-... --operator m.mustermann \
+#       --permits /data/permits.json
+#   docker compose run --rm agent reset_fault '{"station": "HP-01"}'       -> runs once
+#   docker compose exec station python bench.py pump=on pt1=frozen         -> break something
+
+services:
+  station:
+    build: .
+    command: python station.py opc.tcp://0.0.0.0:4840
+    networks: [ot_net]
+
+  mcp-server:
+    build: .
+    command: python mcp_server.py --host 0.0.0.0 --opcua opc.tcp://station:4840
+    networks: [ot_net]
+    depends_on: [station]
+
+  gateway:
+    build: ../..
+    command: >
+      --policy /policy/policy.toml --self-test --agent assistant
+      --upstream http://mcp-server:8081/mcp --listen 0.0.0.0:8080
+      --permits /data/permits.json --state /data/latch.json --audit /data/audit.jsonl
+    environment:
+      INTERLOCK_OPCUA_URL: opc.tcp://station:4840
+    volumes:
+      - ./:/policy:ro
+      - gateway:/data        # permits, E-stop and audit log: mounted here and nowhere else
+    networks: [it_net, ot_net]
+    depends_on: [mcp-server]
+    restart: on-failure
+
+  agent:
+    build: .
+    entrypoint: [python, agent.py]
+    environment:
+      GATEWAY: http://gateway:8080/mcp
+    networks: [it_net]
+    profiles: [agent]
+
+networks:
+  it_net:
+  ot_net:
+    internal: true
+
+volumes:
+  gateway:

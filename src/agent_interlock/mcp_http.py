@@ -50,6 +50,7 @@ from urllib.parse import urlsplit
 
 from .decision import ToolCall
 from .mcp_gateway import INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR, McpGateway
+from .mcp_gateway import dumps as _dumps
 
 MODERN = "2026-07-28"  # first revision with mirrored headers; later ones compare >= this
 HEADER_MISMATCH = -32020
@@ -259,10 +260,6 @@ def format_sse(event: dict[str, str]) -> bytes:
     return "".join(out).encode()
 
 
-def _dumps(msg: Any) -> str:
-    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
-
-
 # ---------------------------------------------------------------- gateway
 
 _LIST = "tools/list"  # marker for a pending tools/list (vs a ToolCall)
@@ -392,14 +389,16 @@ class HttpGateway:
 
     # ---- response processing
 
-    def process(self, msg: Any, work: ToolCall | str | None) -> None:
+    def process(self, msg: Any, work: ToolCall | str | None) -> Any:
+        """Filter or check a response. Returns the message for the client."""
         if work == _LIST:
             result = msg.get("result")
             if isinstance(result, dict):
                 self.learn(result.get("tools"))
             self.core.filter_tools(result)
         elif isinstance(work, ToolCall):
-            self.core.after_call(work, msg)
+            return self.core.settle(work, msg)
+        return msg
 
     # ---- server
 
@@ -525,7 +524,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             msg = json.loads(self.rfile.read(length))
-        except ValueError:
+        except (ValueError, RecursionError):
             self._rpc_error(400, None, PARSE_ERROR, "Parse error")
             return
         if not isinstance(msg, dict):
@@ -559,7 +558,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             call, reply = self.gw.core.gate(msg)
             if reply is not None:
-                status = 200 if "result" in reply else 400
+                code = reply.get("error", {}).get("code")
+                status = 200 if code is None else 500 if code == INTERNAL_ERROR else 400
                 self._send(status, _dumps({"jsonrpc": "2.0", "id": id_, **reply}).encode(),
                            "application/json")  # fmt: skip
                 return
@@ -665,14 +665,14 @@ class _Handler(BaseHTTPRequestHandler):
         if ctype == "application/json" and data:
             try:
                 out = json.loads(data)
-            except ValueError:
+            except (ValueError, RecursionError):
                 out = None
         if work is not None:
             # A request we are tracking must get its JSON-RPC answer. Anything
             # else (wrong id, text/plain, an empty 200, a 5xx page) means the
             # result was never checked: never relay it as if it had been.
             if _is_response(out) and out.get("id") == id_:
-                self.gw.process(out, work)
+                out = self.gw.process(out, work)
                 self._send(resp.status, _dumps(out).encode(), "application/json", passthrough)
                 return
             if 200 <= resp.status < 300 or resp.status >= 500:
@@ -722,16 +722,16 @@ class _Handler(BaseHTTPRequestHandler):
                 if ev.get("data"):
                     try:
                         msg = json.loads(ev["data"])
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue  # not a JSON-RPC message: drop it rather than relay unchecked
                     if not isinstance(msg, dict):
                         continue
                     if _is_response(msg):
                         if not done and msg.get("id") == id_:
-                            self.gw.process(msg, work)
+                            msg = self.gw.process(msg, work)
                             done = True
                         elif session:
-                            self.gw.process(msg, self.gw.unpark(session, msg.get("id")))
+                            msg = self.gw.process(msg, self.gw.unpark(session, msg.get("id")))
                     ev = {**ev, "data": _dumps(msg)}
                 self.wfile.write(format_sse(ev))
                 self.wfile.flush()
@@ -749,13 +749,19 @@ class _Handler(BaseHTTPRequestHandler):
                     self.gw.core.lost(work, "event stream ended before the result")
 
 
-def serve_http(gateway: HttpGateway, host: str, port: int, policy_path: str | None = None) -> None:
+def serve_http(
+    gateway: HttpGateway,
+    host: str,
+    port: int,
+    policy_path: str | None = None,
+    self_test: bool = False,
+) -> None:
     """Run until interrupted. SIGHUP reloads the policy (same as the stdio gateway)."""
     from .mcp_gateway import install_reload
 
     srv = gateway.serve(host, port)
     if policy_path is not None:
-        install_reload(gateway.core, policy_path)
+        install_reload(gateway.core, policy_path, self_test)
     print(
         f"interlock: MCP gateway on http://{host}:{srv.server_port}{gateway.path} "
         f"-> {gateway.upstream.geturl()}",

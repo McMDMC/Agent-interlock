@@ -1,6 +1,80 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (2026-12-21)
+
+A policy can now require a state of the machine, and a new command shows which
+broken sensor would let a call through anyway. Policies from 1.0 load and
+decide as before.
+
+**Added**
+
+- `interlock faults POLICY`: breaks arguments, signals, latches, trips and the
+  robot pose on the real engine and reports the worst true value at which a
+  call would still run. Exit code 1 if a single fault gets one through.
+  `--json` and `--markdown` for reports. [docs/faults.md](docs/faults.md)
+- `--self-test` for `mcp-proxy`, `mcp-http` and `ros2`: the gateway does not
+  start with a policy that fails the analysis, and does not reload one.
+- `[quantities]`, `[signals]` and `[[tools.X.require]]`: conditions on a
+  physical quantity, proven by one or more signals. Wire breaks (NAMUR NE 43
+  band), old values, contradicting signals and a PLC whose life counter
+  stands still are refusals. They do not count towards a lockout.
+  [docs/policy.md](docs/policy.md#conditions-on-the-machine-state)
+- `[opcua]` and the extra `opcua`: read the signals from an OPC UA server.
+  Tested with asyncua 2.2 and 3.0.
+- `interlock permit list|approve|reject` and `--permits FILE`: approvals
+  through the MCP gateways. An approval covers one exact call and one
+  attempt, and everything is checked again when the call runs.
+- `examples/hydraulics`: a simulated station with OPC UA server, MCP server
+  and three policies, as a script and as a Docker setup with separate
+  networks.
+- Python: `Interlock(signals=...)`, `Reading`, `Decision.signals`. Audit
+  records of such decisions carry the readings they were based on.
+- `example = ...` on a param, as a starting value for the analysis.
+
+## 1.0.2 (2026-12-21)
+
+A review of the code turned up ways to lose a stop or to pass a limit. Each
+one is reproduced by a test. Nothing in the policy format changes; policies
+that relied on the holes below are refused or denied now, as
+[docs/stability.md](docs/stability.md) allows for fail-open fixes.
+
+**Safety fixes**
+
+- An E-stop or lockout that is latched while an operator is still deciding
+  wins over their yes. Before, the approved call ran. The whole check is
+  repeated after the approval.
+- Deleting the state file or the Firestore document no longer clears an
+  E-stop on running gateways. They keep the latch and write it back. (With
+  no gateway running, a deleted file is still a cleared latch: protect it.)
+- `NaN`, `Infinity` and numbers too large for a float are refused for every
+  numeric param. Before, a param without `min`/`max` let them through and
+  `NaN` is inside no keep-out zone.
+- `nan` as a keep-out bound or trip limit, and a trip whose `when` names an
+  optional param, are refused at load: they switched the check off.
+- A trip fires when its field is `null`, a list or an object.
+- MCP gateway: half a surrogate pair in a tool result killed the reader
+  thread, and trips were never evaluated again while calls kept going out.
+  Such text passes now. A result that cannot be checked is a fault, and if
+  results can no longer be read, nothing more is forwarded.
+- ROS 2: Ctrl-C and SIGTERM ended the node before the zero velocity and the
+  cancels could leave. Both are sent now.
+- ROS 2: a goal the robot accepts after `server_timeout_s` is cancelled; a
+  cancel the robot refuses or ignores is a fault and is repeated.
+
+**Fixes**
+
+- `require_approval` with `rate = { max = 1 }` could never run: the approval
+  counted as a second request.
+- The gateway starts again after a power cut in the middle of an audit
+  record. The torn piece is moved to `<log>.torn-<time>` and an `audit_torn`
+  record says so. A failed write no longer forks the hash chain.
+- Deeply nested JSON gets a parse error instead of an exception.
+- README and COMPLIANCE no longer claim that every deletion in the audit log
+  is noticed. Records cut off at the end are not, unless the last hash is
+  kept elsewhere.
+
+**Docs**
+
 
 - README cut down to an overview with a demo GIF; the integration guides
   moved to `docs/adk.md`, `docs/mcp.md`, `docs/ros2.md`,

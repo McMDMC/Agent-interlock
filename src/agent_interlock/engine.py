@@ -27,6 +27,7 @@ from .audit import FORMAT as AUDIT_FORMAT
 from .audit import AuditLog
 from .decision import Approval, Decision, ToolCall, Verdict
 from .policy import Policy, ToolRule, segment_hits_box
+from .signals import SignalSource, is_state_rule, judge, snapshot
 from .state import open_store
 
 Approver = Callable[[ToolCall], bool]
@@ -46,16 +47,20 @@ class Interlock:
         state_path: str | Path | None = None,
         store: Any = None,
         pose: PoseSource | None = None,
+        signals: SignalSource | None = None,
     ) -> None:
         self.policy = policy
         self.audit = audit if audit is not None else AuditLog()
         self.approver = approver
         self._clock = clock
         self.pose = pose
+        self.signals = signals
         # tool -> (last allowed target, when): that move may still be running
         self._inflight: dict[str, tuple[dict[str, float], float]] = {}
         self._lock = threading.Lock()
         self._calls: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        # approved runs, counted apart from the requests that led to them
+        self._runs: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._violations: dict[str, deque[float]] = defaultdict(deque)
         # Shared latches: a JSON file (one host) or firestore://... (many hosts).
         self._store = store or (open_store(state_path) if state_path else None)
@@ -92,7 +97,12 @@ class Interlock:
         first, so an approval never overrides a lockout, an E-stop or a policy
         violation that appeared while the human was deciding; it only resolves
         a HOLD. Without ``approval``, a HOLD goes to the configured approver,
-        if there is one.
+        if there is one; the call is evaluated in full again after it said yes.
+
+        Rate limits count twice where a human is involved: requests when they
+        are made, and approved runs when they are approved. An approval does
+        not use up a second request, but two approvals given at once still
+        cannot run closer together than the limit allows.
 
         ``record=False`` is for message streams (``cmd_vel`` at 50 Hz): the
         decision is computed but neither written to the audit log nor counted
@@ -101,16 +111,17 @@ class Interlock:
         not fifty. A HOLD is returned as is (streams cannot wait for a human).
         """
         t0 = time.perf_counter()
+        seen: dict[str, Any] = {}  # machine state the decision is based on
         with self._lock:
             self._sync()
-            verdict, rule, reason = self._evaluate(call)
-            # Lockouts and E-stops are hard stops: observe mode never overrides them.
-            enforced = self.policy.mode == "enforce" or verdict is Verdict.LOCKOUT
-            if record and verdict is Verdict.DENY and enforced:
-                self._record_violation(call.agent, reason)
+            verdict, rule, reason = self._evaluate(call, approval and approval.approved, seen)
+            enforced = self._enforced(verdict)
+            if record and verdict is Verdict.DENY and enforced and not is_state_rule(rule):
+                if approval is None or rule != "rate":  # the operator's timing, not the agent's
+                    self._record_violation(call.agent, reason)
         latency_us = (time.perf_counter() - t0) * 1e6
         if not record:
-            return Decision(verdict, reason, call, rule, enforced, latency_us)
+            return Decision(verdict, reason, call, rule, enforced, latency_us, signals=seen)
         operator: str | None = None
         if verdict is Verdict.HOLD and approval is not None:
             operator = self.audit.operator_id(approval.operator or "unidentified")
@@ -123,7 +134,14 @@ class Interlock:
         elif verdict is Verdict.HOLD and self.approver is not None:
             # Approver runs outside the lock: it may block on a human.
             if self.approver(call):
-                verdict, rule, reason = Verdict.ALLOW, "approval", "approved by operator"
+                # Minutes may have passed. An E-stop, a lockout or a stale pose
+                # that appeared meanwhile beats the yes.
+                with self._lock:
+                    self._sync()
+                    verdict, rule, reason = self._evaluate(call, True, seen)
+                    enforced = self._enforced(verdict)
+                if verdict is Verdict.HOLD:
+                    verdict, rule, reason = Verdict.ALLOW, "approval", "approved by operator"
             else:
                 # A human said no. That holds in observe mode too.
                 verdict, rule, reason = Verdict.DENY, "approval", "rejected by operator"
@@ -136,18 +154,23 @@ class Interlock:
             enforced=enforced,
             latency_us=latency_us,
             operator=operator,
+            signals=seen,
         )
         self.audit.decision(d)
         if d.allowed and d.verdict is Verdict.ALLOW:
-            rule = self.policy.tools.get(call.tool)
-            if rule is not None and rule.path is not None:
-                axes = {a for box in rule.keepout for a in box.bounds}
+            tool = self.policy.tools.get(call.tool)
+            if tool is not None and tool.path is not None:
+                axes = {a for box in tool.keepout for a in box.bounds}
                 with self._lock:
                     self._inflight[call.tool] = (
                         {a: float(call.args[a]) for a in axes},
                         self._clock(),
                     )
         return d
+
+    def _enforced(self, verdict: Verdict) -> bool:
+        # Lockouts and E-stops are hard stops: observe mode never overrides them.
+        return self.policy.mode == "enforce" or verdict is Verdict.LOCKOUT
 
     def record(self, d: Decision, violation: bool = True) -> None:
         """Audit a decision made with ``check(record=False)``; count it as a violation if it is one.
@@ -156,11 +179,17 @@ class Interlock:
         stale message delayed by the network).
         """
         self.audit.decision(d)
-        if violation and d.verdict is Verdict.DENY and d.enforced:
+        if violation and d.verdict is Verdict.DENY and d.enforced and not is_state_rule(d.rule):
             with self._lock:
                 self._record_violation(d.call.agent, d.reason)
 
-    def _evaluate(self, call: ToolCall) -> tuple[Verdict, str, str]:
+    def _evaluate(
+        self, call: ToolCall, answer: bool | None, seen: dict[str, Any]
+    ) -> tuple[Verdict, str, str]:
+        """``answer``: what a human said to this call's HOLD, or None if nobody was asked yet.
+
+        ``seen`` receives the signal values the decision was based on.
+        """
         if call.agent in self._locked_out:
             return Verdict.LOCKOUT, "lockout", f"agent locked out: {self._locked_out[call.agent]}"
 
@@ -193,9 +222,13 @@ class Interlock:
         if rule.path is not None and (hit := self._path_violation(call, rule)) is not None:
             return Verdict.DENY, hit[0], hit[1]
 
+        if rule.require and (hit := self._state_violation(rule, seen)) is not None:
+            return Verdict.DENY, hit[0], hit[1]
+
         if rule.rate is not None:
             now = self._clock()
-            window = self._calls[(call.agent, call.tool)]
+            windows = self._calls if answer is None else self._runs
+            window = windows[(call.agent, call.tool)]
             while window and now - window[0] >= rule.rate.per_s:
                 window.popleft()
             if len(window) >= rule.rate.max_calls:
@@ -204,11 +237,25 @@ class Interlock:
                     "rate",
                     f"rate limit {rule.rate.max_calls}/{rule.rate.per_s}s exceeded",
                 )
-            window.append(now)
+            if answer is not False:  # a rejected call does not run
+                window.append(now)
 
         if rule.require_approval:
             return Verdict.HOLD, "approval", "requires operator approval"
         return Verdict.ALLOW, "", "ok"
+
+    def _state_violation(self, rule: ToolRule, seen: dict[str, Any]) -> tuple[str, str] | None:
+        """Is the machine provably in the state this tool needs? See ``signals``."""
+        seen.clear()
+        if self.signals is None:
+            return "signal:source", "tool needs live signals but the interlock has no signal source"
+        try:
+            got = self.signals()
+            now = self._clock()  # after the source answered: nothing it returns is "future"
+            seen.update(snapshot(got, now))
+            return judge(rule.require, self.policy.signals, got, now)
+        except Exception as e:  # noqa: BLE001 - a broken source is a deny, not a crash
+            return "signal:source", f"signal source failed: {type(e).__name__}: {e}"[:200]
 
     def _path_violation(self, call: ToolCall, rule: ToolRule) -> tuple[str, str] | None:
         """Straight-segment plausibility check against the inflated keep-out boxes.

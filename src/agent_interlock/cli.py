@@ -7,6 +7,7 @@ import json
 import statistics
 import sys
 import time
+from typing import Any
 
 from . import audit
 from .decision import ToolCall
@@ -23,9 +24,18 @@ def _audit_log(target: str) -> audit.AuditLog:
     return audit.AuditLog(target, operator_key=key)
 
 
+def _checked(path: str) -> Policy:
+    """The policy, with its [opcua] wiring checked if it has one."""
+    from .adapters.opcua import load_config
+
+    policy = Policy.from_file(path)
+    load_config(path, policy)
+    return policy
+
+
 def _validate(a: argparse.Namespace) -> int:
     try:
-        p = Policy.from_file(a.policy)
+        p = _checked(a.policy)
     except (PolicyError, OSError, ValueError) as e:
         print(f"INVALID: {e}", file=sys.stderr)
         return 1
@@ -38,10 +48,85 @@ def _validate(a: argparse.Namespace) -> int:
             flags.append(f"rate {t.rate.max_calls}/{t.rate.per_s:g}s")
         if t.keepout:
             flags.append(f"{len(t.keepout)} keep-out")
+        flags += [f"needs {r} ({r.signals} signal{'s' * (r.signals > 1)})" for r in t.require]
         if t.path:
             flags.append(f"path check ({t.path.motion}, +{t.path.margin:g} m)")
         print(f"  {t.name:24} {', '.join(flags)}")
     return 0
+
+
+def _faults(a: argparse.Namespace) -> int:
+    from . import faults
+
+    try:
+        report = faults.analyse(_checked(a.policy))
+    except (PolicyError, OSError, ValueError) as e:
+        print(f"INVALID: {e}", file=sys.stderr)
+        return 1
+    if a.markdown:
+        with open(a.markdown, "w", encoding="utf-8") as f:
+            f.write(faults.to_markdown(report))
+    if a.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(faults.to_text(report, a.verbose))
+    return 0 if report.ok else 1
+
+
+def _permit(a: argparse.Namespace) -> int:
+    from .permit import PermitStore
+
+    store = PermitStore(a.permits)
+    try:
+        if a.action == "list":
+            for id_, p in store.waiting().items():
+                state = {None: "waiting", True: "approved", False: "rejected"}[p["approved"]]
+                print(f"{id_}  {state}  {p['agent']}  {p['tool']} {json.dumps(p['args'])}")
+                for name, r in (p.get("signals") or {}).items():
+                    print(f"    {name} = {r['value']} ({r['age_s']} s old at the request)")
+            return 0
+        if not a.id or not a.operator:
+            print(f"permit {a.action}: give the request id and --operator", file=sys.stderr)
+            return 2
+        p = store.answer(a.id, a.action == "approve", a.operator)
+    except (KeyError, OSError) as e:
+        print(f"permit {a.action}: FAILED: {e.args[0]}", file=sys.stderr)
+        return 1
+    print(f"{a.id}: {a.action} done ({p['tool']} for {p['agent']}, one attempt, {p['ttl_s']:g} s)")
+    return 0
+
+
+def _load(a: argparse.Namespace) -> tuple[Policy, Any]:
+    """Policy and signal source of a gateway. Exits with a message if they do not work."""
+    from .adapters.opcua import OpcUaSignals, load_config
+
+    try:
+        policy = Policy.from_file(a.policy)
+        if a.self_test:
+            from .faults import require_pass
+
+            n = len(require_pass(policy).cases)
+            print(f"interlock: self-test passed ({n} faults and wrong calls)", file=sys.stderr)
+        cfg = load_config(a.policy, policy)
+        if cfg is None and any(t.require for t in policy.tools.values()):
+            raise PolicyError("tools have a require condition but there is no [opcua] table")
+    except (PolicyError, OSError, ValueError) as e:
+        raise SystemExit(f"interlock: {a.policy}: {e}") from None
+    if cfg is None:
+        return policy, None
+    try:
+        import asyncua  # noqa: F401
+    except ImportError:
+        raise SystemExit(
+            "[opcua] needs asyncua: pip install 'mcm-agent-interlock[opcua]'"
+        ) from None
+    return policy, OpcUaSignals(cfg, policy).start()
+
+
+def _permits(a: argparse.Namespace) -> Any:
+    from .permit import PermitStore
+
+    return PermitStore(a.permits, a.permit_ttl) if a.permits else None
 
 
 def _check(a: argparse.Namespace) -> int:
@@ -96,13 +181,10 @@ def _mcp_proxy(a: argparse.Namespace) -> int:
     if not a.command:
         print("interlock mcp-proxy: give the server command after --", file=sys.stderr)
         return 2
-    il = Interlock(
-        Policy.from_file(a.policy),
-        audit=_audit_log(a.audit),
-        state_path=a.state,
-    )
-    gw = McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all)
-    return run_stdio(gw, a.command, policy_path=a.policy)
+    policy, signals = _load(a)
+    il = Interlock(policy, audit=_audit_log(a.audit), state_path=a.state, signals=signals)
+    gw = McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all, permits=_permits(a))
+    return run_stdio(gw, a.command, policy_path=a.policy, self_test=a.self_test)
 
 
 def _mcp_http(a: argparse.Namespace) -> int:
@@ -121,9 +203,10 @@ def _mcp_http(a: argparse.Namespace) -> int:
             raise SystemExit("--upstream-id-token needs an https:// upstream (bearer token)")
         auth = IdTokenSource(a.upstream_audience or audience_for(a.upstream)).headers
     log = _audit_log(a.audit)
-    il = Interlock(Policy.from_file(a.policy), audit=log, state_path=a.state)
+    policy, signals = _load(a)
+    il = Interlock(policy, audit=log, state_path=a.state, signals=signals)
     gw = HttpGateway(
-        McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all),
+        McpGateway(il, agent=a.agent, hide_unlisted=not a.show_all, permits=_permits(a)),
         upstream=a.upstream,
         path=a.path,
         allowed_origins=a.allow_origin,
@@ -131,7 +214,7 @@ def _mcp_http(a: argparse.Namespace) -> int:
         timeout=a.timeout,
         upstream_auth=auth,
     )
-    serve_http(gw, host.strip("[]") or "127.0.0.1", int(port), policy_path=a.policy)
+    serve_http(gw, host.strip("[]") or "127.0.0.1", int(port), a.policy, a.self_test)
     return 0
 
 
@@ -157,7 +240,8 @@ def _ros2(a: argparse.Namespace) -> int:
         return 1
     from .adapters.ros2_node import run
 
-    il = Interlock(policy, audit=_audit_log(a.audit), state_path=a.state)
+    policy, signals = _load(a)
+    il = Interlock(policy, audit=_audit_log(a.audit), state_path=a.state, signals=signals)
     ros_args = a.ros_args[1:] if a.ros_args[:1] == ["--"] else a.ros_args
     run(il, cfg, ros_args)
     return 0
@@ -248,6 +332,20 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("validate", help="load and summarise a policy")
     v.add_argument("policy")
     v.set_defaults(fn=_validate)
+
+    f = sub.add_parser("faults", help="break sensors and arguments: does a call still run?")
+    f.add_argument("policy")
+    f.add_argument("-v", "--verbose", action="store_true", help="list every refused case")
+    f.add_argument("--json", action="store_true", help="full report as JSON")
+    f.add_argument("--markdown", metavar="FILE", help="also write the full report as Markdown")
+    f.set_defaults(fn=_faults)
+
+    pm = sub.add_parser("permit", help="answer calls that wait for approval at a gateway")
+    pm.add_argument("action", choices=["list", "approve", "reject"])
+    pm.add_argument("id", nargs="?")
+    pm.add_argument("--permits", required=True, help="the gateway's permit file")
+    pm.add_argument("--operator")
+    pm.set_defaults(fn=_permit)
 
     for name, fn, helptext in (
         ("check", _check, "dry-run one tool call"),
@@ -358,6 +456,16 @@ def main(argv: list[str] | None = None) -> int:
         if name == "release":
             o.add_argument("--agent", required=True)
         o.set_defaults(fn=_latch_op)
+
+    for p in (m, h):
+        p.add_argument("--permits", help="file for approval requests (see `interlock permit`)")
+        p.add_argument("--permit-ttl", type=float, default=300.0, help="seconds an answer holds")
+    for p in (m, h, r):
+        p.add_argument(
+            "--self-test",
+            action="store_true",
+            help="run `interlock faults` first and refuse a policy that fails it",
+        )
 
     a = ap.parse_args(argv)
     if a.cmd == "mcp-proxy" and a.command[:1] == ["--"]:

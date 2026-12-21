@@ -32,6 +32,7 @@ argument than the one the interlock checked.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import signal
 import subprocess
@@ -42,8 +43,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Any
 
-from .decision import Decision, ToolCall
+from .decision import Decision, ToolCall, Verdict
 from .engine import Interlock
+from .permit import PermitStore
 from .policy import Policy, PolicyError
 
 PARSE_ERROR = -32700
@@ -52,17 +54,31 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 
+def dumps(msg: Any) -> str:
+    """Compact JSON that always encodes to UTF-8.
+
+    A lone surrogate (half an emoji, cut by a string slice) is legal in JSON
+    as an escape but not in UTF-8. Such a message is written with escapes.
+    """
+    text = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return json.dumps(msg, separators=(",", ":"))
+    return text
+
+
 def _encode(msg: dict[str, Any]) -> bytes:
-    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    return dumps(msg).encode() + b"\n"
 
 
 def _error(id_: Any, code: int, message: str) -> bytes:
     return _encode({"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}})
 
 
-def _blocked_result(d: Decision) -> dict[str, Any]:
+def _blocked_result(d: Decision, hint: str = "") -> dict[str, Any]:
     text = f"Blocked by agent-interlock [{d.verdict.value}"
-    text += f" {d.rule}]: {d.reason}" if d.rule else f"]: {d.reason}"
+    text += f" {d.rule}]: {d.reason}{hint}" if d.rule else f"]: {d.reason}{hint}"
     return {
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
@@ -117,8 +133,15 @@ _MAX_PENDING = 10_000  # requests that never get an answer must not grow the map
 class McpGateway:
     """Protocol logic, independent of how bytes are moved (testable without processes)."""
 
-    def __init__(self, interlock: Interlock, agent: str, hide_unlisted: bool = True) -> None:
+    def __init__(
+        self,
+        interlock: Interlock,
+        agent: str,
+        hide_unlisted: bool = True,
+        permits: PermitStore | None = None,
+    ) -> None:
         self.interlock = interlock
+        self.permits = permits  # without it, nobody can answer a HOLD here
         self.agent = agent
         self.hide_unlisted = hide_unlisted
         # json(id) -> None for a pending tools/list, ToolCall for a pending allowed tools/call.
@@ -142,10 +165,29 @@ class McpGateway:
         if not isinstance(name, str) or not isinstance(args, dict):
             return None, {"error": {"code": INVALID_PARAMS, "message": "Invalid params"}}
         call = ToolCall(self.agent, name, args)
-        d = self.interlock.check(call)
+        hint = ""
+        try:
+            policy = self.interlock.policy.digest
+            answer = self.permits.take(call, policy) if self.permits else None
+            d = self.interlock.check(call, approval=answer)
+            if d.verdict is Verdict.HOLD and self.permits and not d.allowed:
+                hint = self._ask(self.permits, d, policy)
+        except Exception as e:  # noqa: BLE001 - no decision (full disk, broken state) is a no
+            print(f"interlock: check failed, call blocked: {e!r}", file=sys.stderr)
+            message = f"agent-interlock could not check this call: {type(e).__name__}"
+            return None, {"error": {"code": INTERNAL_ERROR, "message": message}}
         if not d.allowed:
-            return None, {"result": _blocked_result(d)}
+            return None, {"result": _blocked_result(d, hint)}
         return call, None
+
+    @staticmethod
+    def _ask(permits: PermitStore, d: Decision, policy: str) -> str:
+        if (id_ := permits.request(d, policy)) is None:
+            return ". Too many requests are waiting for an operator already"
+        return (
+            f". Request {id_} is waiting for an operator. Repeat exactly this call once it is "
+            f"approved; the approval holds for {permits.ttl_s:g} s and one attempt"
+        )
 
     def filter_tools(self, result: Any) -> None:
         """Drop tools the policy does not declare from a ``tools/list`` result (in place)."""
@@ -177,6 +219,20 @@ class McpGateway:
             content = result["content"] = []
         content.append({"type": "text", "text": f"agent-interlock: E-stop latched: {reason}"})
 
+    def settle(self, call: ToolCall, msg: dict[str, Any]) -> dict[str, Any]:
+        """``after_call``, but a result that cannot be checked is a fault, not a pass.
+
+        Returns the message for the client.
+        """
+        try:
+            self.after_call(call, msg)
+            return msg
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, nobody read the sensor
+            self.lost(call, f"result could not be checked: {type(e).__name__}")
+            message = "agent-interlock could not check the result"
+            error = {"code": INTERNAL_ERROR, "message": message}
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": error}
+
     def lost(self, call: ToolCall, why: str) -> str | None:
         """An allowed call went out and its outcome is unknown. Same handling as a fault."""
         return self.interlock.fault(call, OutcomeUnknown(why))
@@ -195,7 +251,7 @@ class McpGateway:
             return None, None
         try:
             msg = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, _error(None, PARSE_ERROR, "Parse error")
         if not isinstance(msg, dict):
             # JSON-RPC batches were removed from MCP; refuse rather than inspect half of one.
@@ -241,18 +297,29 @@ class McpGateway:
             if known and call is None:
                 self.filter_tools(msg.get("result"))
             elif call is not None:
-                self.after_call(call, msg)
+                msg = self.settle(call, msg)
         return _encode(msg)
 
 
-def install_reload(gateway: McpGateway, policy_path: str | Path) -> None:
-    """SIGHUP reloads the policy. A broken file is rejected and the old policy stays."""
+def install_reload(gateway: McpGateway, policy_path: str | Path, self_test: bool = False) -> None:
+    """SIGHUP reloads the policy. A broken file is rejected and the old policy stays.
+
+    So is, with ``self_test``, a policy that lets a call through under a single fault.
+    """
     if not hasattr(signal, "SIGHUP"):
         return
 
     def reload(_sig: int, _frame: Any) -> None:
         try:
-            gateway.interlock.reload(Policy.from_file(policy_path), operator="SIGHUP")
+            policy = Policy.from_file(policy_path)
+            if self_test:
+                from .faults import require_pass
+
+                require_pass(policy)
+            # A signal source that is already running keeps its wiring.
+            if (check := getattr(gateway.interlock.signals, "check_reload", None)) is not None:
+                check(policy_path, policy)
+            gateway.interlock.reload(policy, operator="SIGHUP")
         except (PolicyError, OSError) as e:
             gateway.interlock.audit.event("policy_reload_failed", error=str(e))
             print(f"interlock: reload failed, keeping old policy: {e}", file=sys.stderr)
@@ -266,11 +333,13 @@ def run_stdio(
     policy_path: str | Path | None = None,
     stdin: IO[bytes] | None = None,
     stdout: IO[bytes] | None = None,
+    self_test: bool = False,
 ) -> int:
     """Launch the MCP server and relay stdio through the gateway until it exits."""
     cin = stdin or sys.stdin.buffer
     cout = stdout or sys.stdout.buffer
     out_lock = threading.Lock()
+    blind = threading.Event()  # set when server output can no longer be checked
     proc = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert proc.stdin is not None and proc.stdout is not None
 
@@ -285,7 +354,7 @@ def run_stdio(
                 fwd, reply = gateway.from_client(line)
                 if reply:
                     to_client(reply)
-                if fwd:
+                if fwd and not blind.is_set():
                     proc.stdin.write(fwd)
                     proc.stdin.flush()
         except (BrokenPipeError, ValueError):
@@ -297,12 +366,24 @@ def run_stdio(
                 pass
 
     def server_to_client() -> None:
-        for line in proc.stdout:
-            if (out := gateway.from_server(line)) is not None:
-                to_client(out)
+        try:
+            for line in proc.stdout:
+                if (out := gateway.from_server(line)) is not None:
+                    to_client(out)
+        except Exception as e:  # noqa: BLE001
+            # Results can no longer be checked or delivered. Letting calls run
+            # on would mean trips that nobody evaluates: stop forwarding, shut
+            # the server down, keep its pipe empty so that it can exit. Calls
+            # still open are then faulted by drain().
+            blind.set()
+            print(f"interlock: server output lost, shutting down: {e!r}", file=sys.stderr)
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.close()
+            for _ in proc.stdout:
+                pass
 
     if policy_path is not None:
-        install_reload(gateway, policy_path)
+        install_reload(gateway, policy_path, self_test)
 
     threading.Thread(target=client_to_server, daemon=True).start()
     pump = threading.Thread(target=server_to_client, daemon=True)

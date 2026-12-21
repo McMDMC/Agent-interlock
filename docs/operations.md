@@ -7,7 +7,9 @@ Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
 * **Shared.** Every gateway pointing at the same file sees a change on its
   next check. One E-stop stops every agent on the host.
 * **Fail safe.** An unreadable state file latches the E-stop. Deleting the
-  file does not clear a latched E-stop in a running gateway.
+  file (or the Firestore document) clears nothing in a running gateway: it
+  keeps its latches and writes them back. With no gateway running, a deleted
+  file is a cleared E-stop, so only operators should be able to write there.
 
 **Across hosts (Firestore).** `--state firestore://latches/cell-1` (or
 `store=open_store("firestore://...")` in Python) puts the latches in one
@@ -39,6 +41,23 @@ Policy hot-reload: `Interlock.reload(policy, operator=...)`, or SIGHUP for
 the gateway. Every audit log starts with the gateway version and the
 SHA-256 of the active policy, and every reload records the old and new
 hash. For any decision you can prove which code and which policy made it.
+
+## Live signals over OPC UA
+
+* Give the gateway an OPC UA user that can only read
+  (`INTERLOCK_OPCUA_USER`, `INTERLOCK_OPCUA_PASSWORD`) and set `security` in
+  the policy.
+* The age of a value is its ServerTimestamp against the gateway's clock. Keep
+  both clocks synchronised. If the server runs ahead, calls are refused with
+  "timestamp lies ... ahead of our clock": fix the clock, or allow the
+  difference with `max_skew_s`.
+* Many servers put the current time on every read, even when the PLC behind
+  them has stopped. Only a `heartbeat` signal notices that.
+* A reload does not rewire a running gateway. If `[opcua]` or the set of
+  heartbeats changed, the new policy is rejected and the old one stays.
+  Restart to apply it.
+* `interlock: no signals from ...` on stderr says why nothing arrives. The
+  reason of each refused call names the signal.
 
 ## Audit records: export, write-once storage, pseudonyms
 

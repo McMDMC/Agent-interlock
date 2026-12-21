@@ -24,6 +24,12 @@ def guarded(interlock: Interlock, agent: str, name: str | None = None) -> Callab
 
     Positional arguments are mapped to parameter names, so the policy always
     sees the call as ``{arg_name: value}``.
+
+    This is the gate only. It does not look at the function's own defaults: an
+    optional param the caller leaves out is not checked, the default runs. Give
+    such params ``required = true`` in the policy or keep the default inside the
+    limits. Results and exceptions are not evaluated either; for ``trip`` and
+    ``estop_on_fault`` call ``check_result()`` / ``fault()``, or use an adapter.
     """
 
     def wrap(fn: F) -> F:

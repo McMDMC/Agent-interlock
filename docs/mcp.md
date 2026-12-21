@@ -45,6 +45,50 @@ Tested with the official MCP Python SDK 2.3.0 on both sides
 without dropping the session. A broken policy is rejected, the old one stays
 active, and both outcomes are written to the audit log.
 
+## Approvals: `interlock permit`
+
+A tool with `require_approval = true` needs a person. Start either gateway
+with `--permits FILE` and the call waits for one:
+
+```bash
+interlock mcp-http --policy cell.toml --agent assistant --upstream ... \
+    --permits /var/lib/interlock/permits.json --permit-ttl 300
+
+interlock permit list    --permits /var/lib/interlock/permits.json
+interlock permit approve P-3f9a1c --operator m.mustermann --permits /var/lib/interlock/permits.json
+interlock permit reject  P-3f9a1c --operator m.mustermann --permits /var/lib/interlock/permits.json
+```
+
+1. The agent calls the tool. The gateway answers with `hold` and a request
+   number. `permit list` shows the operator the call and the readings.
+2. The operator approves or rejects.
+3. The agent repeats exactly the same call. The gateway takes the answer out
+   of the file and decides again from scratch.
+
+An approval covers one agent, one tool, one set of arguments and one version
+of the policy, for `--permit-ttl` seconds and one attempt. If the pressure is
+back when the call runs, the call is refused and the approval is gone: the
+operator agreed to a machine in another state.
+
+* **Whoever can write the file can approve.** The agent must have no shell,
+  file tool or shared volume that reaches it.
+* Run `interlock permit` as the user the gateway runs as. The file is
+  readable for that user only.
+* The operator's name is typed in, not verified. Access to that shell is the
+  check.
+* The file belongs to one host. Cloud Run instances do not share it, so
+  approvals need a single instance there.
+* Without `--permits` nobody can answer, and the call stays on hold as in
+  1.0.
+
+## Live signals and the self-test
+
+If the policy has an `[opcua]` table ([format](policy.md#conditions-on-the-machine-state)),
+both gateways read the signals in the background. A lost connection makes the
+values old, and the calls that need them are refused. `--self-test` runs the
+[fault analysis](faults.md) first and refuses to start with a policy that
+fails it.
+
 ## Over Streamable HTTP (Cloud Run)
 
 `interlock mcp-http` is a reverse proxy for one MCP endpoint. It applies the
@@ -101,7 +145,7 @@ Run IAM. Latches live in Firestore, so the service can scale out and still
 has one E-stop: give the service account `roles/datastore.user`.
 
 ```bash
-docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:1.0.0 .
+docker build -t REGION-docker.pkg.dev/PROJECT_ID/agent-interlock/gateway:1.1.0 .
 gcloud run services replace deploy/cloudrun/service.yaml --region REGION
 ```
 

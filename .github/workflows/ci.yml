@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.13"]
-        extras: ["dev", "dev,adk,mcp"]
+        extras: ["dev", "dev,adk,mcp,opcua"]
         include:
           - python: "3.12"
             extras: "dev"
@@ -30,9 +30,33 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: pytest -q
       - run: interlock validate policies/robot_cell.toml
+      - name: no single fault gets a call through the shipped policies
+        run: for p in policies/*.toml examples/hydraulics/policy.toml; do interlock faults "$p" || exit 1; done
       - run: interlock ros2 --policy policies/amr_ros2.toml --check-only
       - run: python examples/robot_cell_demo.py
       - run: interlock bench policies/robot_cell.toml --tool move_arm --args '{"x":0.1,"y":0.1,"z":0.4,"speed":0.1}'
+
+  hydraulics:
+    # The demo station over real OPC UA and MCP: once as processes, once in Docker,
+    # where the agent's network must not reach the machine.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        asyncua: ["2.2.0", "3.0.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,mcp,opcua]" "asyncua==${{ matrix.asyncua }}"
+      - run: pytest -q -rs tests/test_opcua.py
+      - run: python examples/hydraulics/demo.py
+      - if: matrix.asyncua == '3.0.0'
+        working-directory: examples/hydraulics
+        run: |
+          docker compose up -d --build
+          ./check_docker.sh || { docker compose logs; exit 1; }
 
   firestore:
     # firestore:// latch state against the official emulator (no GCP project needed).

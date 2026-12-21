@@ -68,6 +68,15 @@ Call it "path plausibility check" in your documentation. Do not cite it as
 the means to keep the machine inside its movement space under Annex III
 1.2.1. Safe zones belong in the robot's safety controller.
 
+**Live signals and the fault analysis.** `[[tools.X.require]]` with two
+signals is a plausibility check with a second signal. Do not call it a
+two-channel structure or derive a category or Performance Level from it: the
+gateway, its operating system and the network in between are ordinary single
+components. The report of `interlock faults` can go into the technical file as
+a record of what the gate was tested against. It is not an FMEA and does not
+replace the risk assessment. Preventing unexpected start-up (ISO 14118) stays
+with the machine.
+
 ## 3a. Mobile robots (ROS 2 adapter)
 
 For driverless industrial trucks and AMRs, personnel protection is the
@@ -143,8 +152,11 @@ costs little either way.
 
 **How records are kept**
 
-* Hash-chained JSONL (`audit.jsonl`): editing or deleting a line breaks
-  the chain (`interlock verify-audit`). Tamper-evident, not tamper-proof.
+* Hash-chained JSONL (`audit.jsonl`): editing a line, or deleting one from
+  the start or the middle, breaks the chain (`interlock verify-audit`).
+  Cutting off the *last* lines does not: the file alone cannot show that
+  something came after them. Export regularly (below), then the last hash
+  is on record elsewhere. Tamper-evident, not tamper-proof.
 * `interlock audit-export LOG --out DIR --profile 1y|5y`: verifies the
   chain and writes a read-only segment plus manifest (SHA-256, first and
   last record, versions, policy hashes, `retain_until`). Successive
