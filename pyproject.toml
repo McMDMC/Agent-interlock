@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "mcm-agent-interlock"
 dynamic = ["version"]
-description = "Deterministic gate for AI agent tool calls (MCP, ADK, ROS 2): policy envelope, fail-closed, lockout, E-stop latch, tamper-evident audit trail. Not a safety component."
+description = "Deterministic gate for AI agent tool calls (MCP, ADK, ROS 2): policy envelope, live OPC UA signals, fault analysis of the policy, lockout, E-stop latch, tamper-evident audit trail. Not a safety component."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "McMDMC" }]
-keywords = ["ai-agents", "guardrails", "tool-calling", "mcp", "adk", "robotics", "safety"]
+keywords = ["ai-agents", "guardrails", "tool-calling", "mcp", "adk", "robotics", "opc-ua", "industrial-automation", "safety"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Intended Audience :: Developers",

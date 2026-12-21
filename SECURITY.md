@@ -41,7 +41,7 @@ Release artifacts on GitHub come with `SHA256SUMS` and a signed build
 provenance attestation. Verify a downloaded file with:
 
 ```bash
-gh attestation verify agent_interlock-1.0.0-py3-none-any.whl --repo McMDMC/Agent-interlock
+gh attestation verify mcm_agent_interlock-1.1.0-py3-none-any.whl --repo McMDMC/Agent-interlock
 ```
 
 agent-interlock is not a safety component. A vulnerability here does not

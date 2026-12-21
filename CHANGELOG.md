@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.1.0 (2026-12-21)
+
+A policy can now require a state of the machine, and a new command shows which
+broken sensor would let a call through anyway. Policies from 1.0 load and
+decide as before.
+
+**Added**
+
+- `interlock faults POLICY`: breaks arguments, signals, latches, trips and the
+  robot pose on the real engine and reports the worst true value at which a
+  call would still run. Exit code 1 if a single fault gets one through.
+  `--json` and `--markdown` for reports. [docs/faults.md](docs/faults.md)
+- `--self-test` for `mcp-proxy`, `mcp-http` and `ros2`: the gateway does not
+  start with a policy that fails the analysis, and does not reload one.
+- `[quantities]`, `[signals]` and `[[tools.X.require]]`: conditions on a
+  physical quantity, proven by one or more signals. Wire breaks (NAMUR NE 43
+  band), old values, contradicting signals and a PLC whose life counter
+  stands still are refusals. They do not count towards a lockout.
+  [docs/policy.md](docs/policy.md#conditions-on-the-machine-state)
+- `[opcua]` and the extra `opcua`: read the signals from an OPC UA server.
+  Tested with asyncua 2.2 and 3.0.
+- `interlock permit list|approve|reject` and `--permits FILE`: approvals
+  through the MCP gateways. An approval covers one exact call and one
+  attempt, and everything is checked again when the call runs.
+- `examples/hydraulics`: a simulated station with OPC UA server, MCP server
+  and three policies, as a script and as a Docker setup with separate
+  networks.
+- Python: `Interlock(signals=...)`, `Reading`, `Decision.signals`. Audit
+  records of such decisions carry the readings they were based on.
+- `example = ...` on a param, as a starting value for the analysis.
+
 ## 1.0.2 (2026-12-21)
 
 A review of the code turned up ways to lose a stop or to pass a limit. Each

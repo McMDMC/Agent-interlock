@@ -1,7 +1,7 @@
 """Permits: a human answers a HOLD for an agent behind the MCP gateway.
 
     interlock permit list    --permits permits.json
-    interlock permit approve --permits permits.json P-3f9a1c --operator m.mcmorris
+    interlock permit approve --permits permits.json P-3f9a1c --operator m.mustermann
 
 A tool with ``require_approval`` puts the call on hold. The gateway writes a
 request to the permit file and tells the agent to call again. The operator

@@ -98,7 +98,7 @@ class Demo:
             result = await c.call_tool(tool, args)
         text = result.content[0].text
         print(f"  agent     {tool} {list(args.values())}")
-        text = text.replace("Blocked by agent-interlock ", "")
+        text = " ".join(text.replace("Blocked by agent-interlock ", "").split())
         print(f"  {'gateway' if result.is_error else 'server':9} {text}")
         return text
 

@@ -218,7 +218,8 @@ def test_cli_exit_codes_and_reports(tmp_path):
     data = json.loads(out.stdout)
     assert data["ok"] and data["policy"] == Policy.from_file(good).digest
     assert "| pt: wire break (0 mA) | refused | signal:pt |" in (tmp_path / "r.md").read_text()
-    assert cli("faults", tmp_path / "none.toml").returncode == 2
+    out = cli("faults", tmp_path / "none.toml")
+    assert out.returncode == 1 and out.stderr.startswith("INVALID")
 
 
 def test_report_texts_never_claim_too_much():

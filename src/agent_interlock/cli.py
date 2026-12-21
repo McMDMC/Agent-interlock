@@ -24,9 +24,18 @@ def _audit_log(target: str) -> audit.AuditLog:
     return audit.AuditLog(target, operator_key=key)
 
 
+def _checked(path: str) -> Policy:
+    """The policy, with its [opcua] wiring checked if it has one."""
+    from .adapters.opcua import load_config
+
+    policy = Policy.from_file(path)
+    load_config(path, policy)
+    return policy
+
+
 def _validate(a: argparse.Namespace) -> int:
     try:
-        p = Policy.from_file(a.policy)
+        p = _checked(a.policy)
     except (PolicyError, OSError, ValueError) as e:
         print(f"INVALID: {e}", file=sys.stderr)
         return 1
@@ -50,10 +59,10 @@ def _faults(a: argparse.Namespace) -> int:
     from . import faults
 
     try:
-        report = faults.analyse(Policy.from_file(a.policy))
+        report = faults.analyse(_checked(a.policy))
     except (PolicyError, OSError, ValueError) as e:
         print(f"INVALID: {e}", file=sys.stderr)
-        return 2
+        return 1
     if a.markdown:
         with open(a.markdown, "w", encoding="utf-8") as f:
             f.write(faults.to_markdown(report))

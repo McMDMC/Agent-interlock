@@ -1,6 +1,6 @@
 # Architecture
 
-Four views of the codebase (v1.0.0). GitHub renders these diagrams inline.
+Four views of the codebase (v1.1.0). GitHub renders these diagrams inline.
 
 ## 1. Modules and how they connect
 
@@ -24,12 +24,16 @@ flowchart TB
         guard["guard.py<br/>@guarded"]
         ros2["adapters/ros2.py + ros2_node.py<br/>VelocityGate · ActionGate"]
         cli["cli.py<br/>interlock ..."]
+        opcua["adapters/opcua.py<br/>OpcUaSignals (read only)"]
     end
 
     subgraph core["Core (stdlib only)"]
         engine["engine.py<br/>Interlock.check()<br/>lockout · E-stop · reload"]
         policy["policy.py<br/>Policy · ToolRule · ParamRule<br/>KeepOut · RateLimit"]
         decision["decision.py<br/>ToolCall · Decision · Verdict"]
+        signals["signals.py<br/>live conditions, plausibility"]
+        faults["faults.py<br/>breaks signals and arguments"]
+        permit["permit.py<br/>PermitStore (one call, one attempt)"]
     end
 
     subgraph persist["Persistence"]
@@ -61,6 +65,15 @@ flowchart TB
     ros2 --> engine
     cli -->|validate · check · bench · mcp-proxy · mcp-http| engine
     cli -->|estop · reset · release · status| state
+
+    plc[("PLC / OPC UA server")] -->|background poll| opcua
+    opcua -->|last readings| engine
+    engine --> signals
+    faults -->|every fault, real decision| engine
+    cli -->|faults · --self-test| faults
+    cli -->|permit approve / reject| permit
+    gw -->|request / take| permit
+    permit --> permitfile[("permits.json<br/>operator only")]
 
     engine --> policy
     engine --> decision
@@ -104,7 +117,9 @@ flowchart TD
     pr -->|no| DENY
     pr -->|yes| ko{"Target inside a<br/>keep-out zone?"}
     ko -->|yes| DENY
-    ko -->|no| rt{"Rate limit<br/>exceeded?"}
+    ko -->|no| st{"Machine state proven?<br/>signals usable, no contradiction,<br/>enough proofs"}
+    st -->|no| DENYS["DENY<br/>(not counted as a violation)"]
+    st -->|yes| rt{"Rate limit<br/>exceeded?"}
     rt -->|yes| DENY
     rt -->|no| ap{"require_approval?"}
     ap -->|no| ALLOW["ALLOW"]
@@ -117,15 +132,18 @@ flowchart TD
     viol --> n{"lockout_after reached<br/>within window?"}
     n -->|yes| latchagent["Latch agent lockout<br/>→ latch.json"]
 
-    LOCK & DENY & HOLD & ALLOW & REJ --> log[("Audit record<br/>hash-chained")]
+    LOCK & DENY & DENYS & HOLD & ALLOW & REJ --> log[("Audit record<br/>hash-chained")]
 
     classDef ok fill:#d8f3dc,stroke:#2d6a4f,color:#1b4332
     classDef bad fill:#ffe5e5,stroke:#c0392b,color:#7b241c
     classDef wait fill:#fff3cd,stroke:#b7950b,color:#7d6608
     class ALLOW ok
-    class DENY,LOCK,REJ bad
+    class DENY,DENYS,LOCK,REJ bad
     class HOLD wait
 ```
+
+After an approval the whole chain runs again: a latch, a limit or a machine
+state that changed in the meantime beats the yes.
 
 In **observe** mode, DENY and HOLD are logged but not enforced.
 LOCKOUT (lockouts and the E-stop) and an operator's rejection are always
@@ -210,6 +228,10 @@ sequenceDiagram
 | `src/agent_interlock/engine.py` | `Interlock`: check pipeline, violation counting, lockout, E-stop, reload |
 | `src/agent_interlock/policy.py` | TOML → compiled, validated `Policy` (fails at load, never at call time) |
 | `src/agent_interlock/decision.py` | `ToolCall`, `Decision`, `Verdict` value types |
+| `src/agent_interlock/signals.py` | `Signal`, `Quantity`, `Require`: what a reading proves, contradictions between signals |
+| `src/agent_interlock/faults.py`, `_fault_signals.py` | `interlock faults`: breaks arguments, signals, latches, trips and pose on the real engine |
+| `src/agent_interlock/permit.py` | `PermitStore`: approvals for one exact call and one attempt |
+| `src/agent_interlock/adapters/opcua.py` | Reads the signals from an OPC UA server in a background thread |
 | `src/agent_interlock/audit.py` | Hash-chained JSONL audit log, `verify()` |
 | `src/agent_interlock/state.py` | `LatchStore`: persistent, cross-process lockouts and E-stop; `open_store()` picks file or `firestore://` |
 | `src/agent_interlock/retention.py` | Audit export: verified read-only segments + manifest, Object Lock upload |
@@ -224,5 +246,6 @@ sequenceDiagram
 | `src/agent_interlock/cli.py` | `interlock` command |
 | `policies/robot_cell.toml` | Example policy for a robot cell |
 | `examples/` | Scripted demo, ADK agent, MCP robot server (stdio or HTTP) |
+| `examples/hydraulics/` | Simulated hydraulic station (OPC UA), MCP server, demo, Docker setup with separate networks |
 | `deploy/cloudrun/service.yaml`, `Dockerfile` | Cloud Run: gateway as ingress, MCP server as sidecar |
-| `tests/` | 129 tests incl. real ADK (scripted-model end-to-end) and MCP SDK interop (stdio + HTTP) |
+| `tests/` | Includes real ADK (scripted-model end-to-end), MCP SDK interop (stdio + HTTP), a real OPC UA server and random policies against the fault analysis |

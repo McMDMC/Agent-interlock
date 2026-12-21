@@ -1,6 +1,7 @@
 """Live signals from a real OPC UA server (asyncua, in this process)."""
 
 import asyncio
+import signal
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,8 @@ import pytest
 
 from agent_interlock import Interlock, Policy, PolicyError, ToolCall, Verdict
 from agent_interlock.adapters.opcua import OpcUaSignals, config_from_dict, load_config
+from agent_interlock.cli import main
+from agent_interlock.mcp_gateway import McpGateway, install_reload
 
 asyncua = pytest.importorskip("asyncua")
 from asyncua import ua  # noqa: E402
@@ -221,3 +224,34 @@ def test_bad_config(change, msg):
     good = {"url": "opc.tcp://x", "poll_s": 0.05, "nodes": {"pt": "a", "life": "b"}}
     with pytest.raises(PolicyError, match=msg):
         config_from_dict({**good, **change}, Policy.from_toml(TOML.format(port=1)))
+
+
+def test_cli_checks_the_wiring_without_asyncua(tmp_path, capsys):
+    path = tmp_path / "p.toml"
+    path.write_text(TOML.format(port=1))
+    assert main(["validate", str(path)]) == 0
+    path.write_text(TOML.format(port=1).replace("life = ", "lief = "))
+    assert main(["validate", str(path)]) == 1 and "no node for" in capsys.readouterr().err
+    assert main(["faults", str(path)]) == 1
+
+
+def test_reload_keeps_the_old_policy_if_the_wiring_changed(tmp_path):
+    """The running source would go on reading the old nodes, or judge a counter by its timestamp."""
+    path = tmp_path / "p.toml"
+    path.write_text(TOML.format(port=1))
+    policy = Policy.from_file(path)
+    il = Interlock(policy, signals=OpcUaSignals(load_config(path, policy), policy))
+    old = signal.getsignal(signal.SIGHUP)
+    try:
+        install_reload(McpGateway(il, agent="a"), path)
+        for a, b in (("s=pt", "s=other"), ('type = "heartbeat"', 'type = "switch"\nBELOW')):
+            text = TOML.format(port=1).replace(a, b)
+            path.write_text(text.replace("BELOW", 'measures = "p"\nbelow = 5'))
+            signal.raise_signal(signal.SIGHUP)
+            assert il.policy.digest == policy.digest
+            assert "restart" in il.audit.records[-1]["error"]
+        path.write_text(TOML.format(port=1).replace("max = 5", "max = 4"))
+        signal.raise_signal(signal.SIGHUP)
+        assert il.policy.digest != policy.digest
+    finally:
+        signal.signal(signal.SIGHUP, old)

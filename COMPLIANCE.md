@@ -68,6 +68,15 @@ Call it "path plausibility check" in your documentation. Do not cite it as
 the means to keep the machine inside its movement space under Annex III
 1.2.1. Safe zones belong in the robot's safety controller.
 
+**Live signals and the fault analysis.** `[[tools.X.require]]` with two
+signals is a plausibility check with a second signal. Do not call it a
+two-channel structure or derive a category or Performance Level from it: the
+gateway, its operating system and the network in between are ordinary single
+components. The report of `interlock faults` can go into the technical file as
+a record of what the gate was tested against. It is not an FMEA and does not
+replace the risk assessment. Preventing unexpected start-up (ISO 14118) stays
+with the machine.
+
 ## 3a. Mobile robots (ROS 2 adapter)
 
 For driverless industrial trucks and AMRs, personnel protection is the

@@ -316,6 +316,9 @@ def install_reload(gateway: McpGateway, policy_path: str | Path, self_test: bool
                 from .faults import require_pass
 
                 require_pass(policy)
+            # A signal source that is already running keeps its wiring.
+            if (check := getattr(gateway.interlock.signals, "check_reload", None)) is not None:
+                check(policy_path, policy)
             gateway.interlock.reload(policy, operator="SIGHUP")
         except (PolicyError, OSError) as e:
             gateway.interlock.audit.event("policy_reload_failed", error=str(e))

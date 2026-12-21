@@ -101,8 +101,11 @@ class Signal:
             return "no value"
         age = now - r.ts
         if not -self.max_skew_s <= age <= self.max_age_s:  # also refuses a nan timestamp
-            what = "counter stands still for" if self.kind == "heartbeat" else "value is"
-            return f"{what} {age:.3g} s (max {self.max_age_s:g} s)"
+            if age < 0:
+                return f"timestamp lies {-age:.3g} s ahead of our clock (max_skew_s)"
+            if self.kind == "heartbeat":
+                return f"counter stands still for {age:.3g} s (max {self.max_age_s:g} s)"
+            return f"value is {age:.3g} s old (max {self.max_age_s:g} s)"
         if r.good is not True:
             return "source marks the value as bad"
         if self.kind == "heartbeat":

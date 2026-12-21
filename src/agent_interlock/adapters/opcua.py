@@ -91,6 +91,10 @@ def config_from_dict(data: Any, policy: Policy) -> OpcUaConfig:
     return OpcUaConfig(url, dict(nodes), poll, security)
 
 
+def _beats(policy: Policy) -> set[str]:
+    return {n for n, s in policy.signals.items() if s.kind == "heartbeat"}
+
+
 class OpcUaSignals:
     """Pass an instance as ``Interlock(signals=...)``."""
 
@@ -101,7 +105,7 @@ class OpcUaSignals:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cfg = cfg
-        self._beats = {n for n, s in policy.signals.items() if s.kind == "heartbeat"}
+        self._beats = _beats(policy)
         self._clock = clock
         self._now: dict[str, Reading] = {}
         self._count: dict[str, Any] = {}  # last value of each heartbeat
@@ -111,6 +115,11 @@ class OpcUaSignals:
 
     def __call__(self) -> dict[str, Reading]:
         return self._now  # replaced as a whole, never changed
+
+    def check_reload(self, policy_path: str | Path, policy: Policy) -> None:
+        """PolicyError if the new policy file wires the signals differently than we read them."""
+        if load_config(policy_path, policy) != self.cfg or _beats(policy) != self._beats:
+            raise PolicyError("[opcua] or a heartbeat changed: restart the gateway to apply it")
 
     def start(self) -> OpcUaSignals:
         self._thread.start()

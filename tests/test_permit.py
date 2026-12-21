@@ -59,9 +59,9 @@ def test_hold_ask_approve_run_once(rig):
     ran, text = rig.call()
     assert not ran and rig.only() in text
     assert not rig.call()[0] and rig.only() in text  # asking again is the same request
-    rig.store.answer(rig.only(), True, "m.mcmorris")
+    rig.store.answer(rig.only(), True, "m.mustermann")
     assert rig.call()[0]
-    assert rig.il.audit.records[-1]["operator"] == "m.mcmorris"
+    assert rig.il.audit.records[-1]["operator"] == "m.mustermann"
     assert not rig.call()[0]  # used up
 
 
