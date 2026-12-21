@@ -42,6 +42,7 @@ class Decision:
     enforced: bool = True  # False in observe mode: logged but not blocked
     latency_us: float = 0.0
     operator: str | None = None  # set when a human answered a HOLD
+    signals: dict[str, Any] = field(default_factory=dict)  # machine state it was based on
 
     @property
     def allowed(self) -> bool:

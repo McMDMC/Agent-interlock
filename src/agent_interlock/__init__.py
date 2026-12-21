@@ -6,6 +6,7 @@ from .decision import Approval, Decision, ToolCall, Verdict
 from .engine import Interlock
 from .guard import InterlockBlocked, guarded
 from .policy import Policy, PolicyError
+from .signals import Reading
 
 __all__ = [
     "Approval",
@@ -15,6 +16,7 @@ __all__ = [
     "InterlockBlocked",
     "Policy",
     "PolicyError",
+    "Reading",
     "ToolCall",
     "Verdict",
     "guarded",

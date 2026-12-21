@@ -171,7 +171,9 @@ class AuditLog:
         self._file = None
 
     def decision(self, d: Decision) -> dict[str, Any]:
-        extra = {"operator": d.operator} if d.operator is not None else {}
+        extra: dict[str, Any] = {"operator": d.operator} if d.operator is not None else {}
+        if d.signals:
+            extra["signals"] = d.signals
         return self.event(
             "decision",
             agent=d.call.agent,

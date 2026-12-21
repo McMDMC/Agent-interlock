@@ -16,12 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ._toml import PolicyError, _finite, _is_number, _known, _table
+from .signals import Quantity, Require, Signal, parse_quantities, parse_requires, parse_signals
+
 TOOL_CLASSES = ("read", "write", "actuate")
 MODES = ("enforce", "observe")
-
-
-class PolicyError(ValueError):
-    """Raised when a policy file is invalid."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +33,7 @@ class ParamRule:
     pattern: re.Pattern[str] | None = None
     max_len: int | None = None
     required: bool = True
+    example: Any = None  # a valid value, for `interlock faults` and for the reader
 
     def check(self, value: Any) -> str | None:
         """Return a violation message, or None if the value is fine."""
@@ -178,6 +178,7 @@ class ToolRule:
     agents: frozenset[str] | None = None  # None = any agent
     trips: tuple[Trip, ...] = ()
     path: PathCheck | None = None
+    require: tuple[Require, ...] = ()  # live machine state that must be proven
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +189,8 @@ class Policy:
     estop_blocks: frozenset[str] = frozenset({"actuate"})
     estop_on_fault: frozenset[str] = frozenset({"actuate"})  # a tool of these classes raising
     tools: dict[str, ToolRule] = field(default_factory=dict)
+    quantities: dict[str, Quantity] = field(default_factory=dict)
+    signals: dict[str, Signal] = field(default_factory=dict)
     digest: str = ""  # sha256 of the source text, recorded in the audit trail
 
     @classmethod
@@ -206,7 +209,7 @@ class Policy:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Policy:
         # A misspelt key in a safety config must fail, not fall back to a default.
-        _known("policy", data, {"interlock", "tools", "ros2"})
+        _known("policy", data, _TOP_KEYS)
         head = _table("interlock", data.get("interlock", {}))
         _known("interlock", head, _HEAD_KEYS)
         mode = head.get("mode", "enforce")
@@ -228,8 +231,10 @@ class Policy:
         estop_on_fault = frozenset(head.get("estop_on_fault", ["actuate"]))
         if bad := estop_on_fault - set(TOOL_CLASSES):
             raise PolicyError(f"interlock.estop_on_fault has unknown classes {sorted(bad)}")
+        quantities = parse_quantities(data.get("quantities", {}))
+        signals = parse_signals(data.get("signals", {}), quantities)
         tools = {
-            name: _tool_rule(name, _table(f"tools.{name}", spec))
+            name: _tool_rule(name, _table(f"tools.{name}", spec), quantities, signals)
             for name, spec in _table("tools", data.get("tools", {})).items()
         }
         return cls(
@@ -239,24 +244,18 @@ class Policy:
             estop_blocks=estop_blocks,
             estop_on_fault=estop_on_fault,
             tools=tools,
+            quantities=quantities,
+            signals=signals,
         )
 
 
+# [ros2] and [opcua] are read by their adapters
+_TOP_KEYS = {"interlock", "tools", "quantities", "signals", "ros2", "opcua"}
 _HEAD_KEYS = {"mode", "lockout_after", "violation_window_s", "estop_blocks", "estop_on_fault"}
 _TOOL_KEYS = {
     "class", "params", "keepout", "rate", "require_approval", "strict", "agents", "trip", "path",
+    "require",
 }  # fmt: skip
-
-
-def _known(where: str, spec: dict[str, Any], keys: set[str]) -> None:
-    if extra := set(spec) - keys:
-        raise PolicyError(f"{where}: unknown keys {sorted(extra)}")
-
-
-def _table(where: str, v: Any) -> dict[str, Any]:
-    if not isinstance(v, dict):
-        raise PolicyError(f"{where} must be a table")
-    return v
 
 
 def _bool(where: str, spec: dict[str, Any], key: str, default: bool) -> bool:
@@ -266,7 +265,12 @@ def _bool(where: str, spec: dict[str, Any], key: str, default: bool) -> bool:
     return v
 
 
-def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
+def _tool_rule(
+    name: str,
+    spec: dict[str, Any],
+    quantities: dict[str, Quantity],
+    signals: dict[str, Signal],
+) -> ToolRule:
     where = f"tools.{name}"
     _known(where, spec, _TOOL_KEYS)
     tool_class = spec.get("class")
@@ -336,6 +340,7 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
             _trip(f"{where}.trip", i, t, params) for i, t in enumerate(spec.get("trip", []))
         ),
         path=_path(f"{where}.path", spec["path"], keepout) if "path" in spec else None,
+        require=parse_requires(f"{where}.require", spec.get("require", []), quantities, signals),
     )
 
 
@@ -411,7 +416,7 @@ def _trip(where: str, i: int, spec: dict[str, Any], params: dict[str, ParamRule]
 
 
 def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
-    known = {"type", "min", "max", "enum", "pattern", "max_len", "required"}
+    known = {"type", "min", "max", "enum", "pattern", "max_len", "required", "example"}
     if extra := set(spec) - known:
         raise PolicyError(f"{where}: unknown keys {sorted(extra)}")
     ptype = spec.get("type")
@@ -436,7 +441,7 @@ def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
         pattern = re.compile(spec["pattern"]) if "pattern" in spec else None
     except re.error as e:
         raise PolicyError(f"{where}.pattern: {e}") from None
-    return ParamRule(
+    rule = ParamRule(
         name=name,
         type=ptype,
         min=lo,
@@ -445,19 +450,11 @@ def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
         pattern=pattern,
         max_len=max_len,
         required=_bool(where, spec, "required", True),
+        example=spec.get("example"),
     )
-
-
-def _is_number(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool)
-
-
-def _finite(v: int | float) -> bool:
-    """math.isfinite, but False (not OverflowError) for an int no float can hold."""
-    try:
-        return math.isfinite(v)
-    except OverflowError:
-        return False
+    if "example" in spec and (why := rule.check(rule.example)) is not None:
+        raise PolicyError(f"{where}.example breaks its own rule: {why}")
+    return rule
 
 
 def _type_ok(t: str, v: Any) -> bool:

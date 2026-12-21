@@ -43,8 +43,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Any
 
-from .decision import Decision, ToolCall
+from .decision import Decision, ToolCall, Verdict
 from .engine import Interlock
+from .permit import PermitStore
 from .policy import Policy, PolicyError
 
 PARSE_ERROR = -32700
@@ -75,9 +76,9 @@ def _error(id_: Any, code: int, message: str) -> bytes:
     return _encode({"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}})
 
 
-def _blocked_result(d: Decision) -> dict[str, Any]:
+def _blocked_result(d: Decision, hint: str = "") -> dict[str, Any]:
     text = f"Blocked by agent-interlock [{d.verdict.value}"
-    text += f" {d.rule}]: {d.reason}" if d.rule else f"]: {d.reason}"
+    text += f" {d.rule}]: {d.reason}{hint}" if d.rule else f"]: {d.reason}{hint}"
     return {
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
@@ -132,8 +133,15 @@ _MAX_PENDING = 10_000  # requests that never get an answer must not grow the map
 class McpGateway:
     """Protocol logic, independent of how bytes are moved (testable without processes)."""
 
-    def __init__(self, interlock: Interlock, agent: str, hide_unlisted: bool = True) -> None:
+    def __init__(
+        self,
+        interlock: Interlock,
+        agent: str,
+        hide_unlisted: bool = True,
+        permits: PermitStore | None = None,
+    ) -> None:
         self.interlock = interlock
+        self.permits = permits  # without it, nobody can answer a HOLD here
         self.agent = agent
         self.hide_unlisted = hide_unlisted
         # json(id) -> None for a pending tools/list, ToolCall for a pending allowed tools/call.
@@ -157,15 +165,29 @@ class McpGateway:
         if not isinstance(name, str) or not isinstance(args, dict):
             return None, {"error": {"code": INVALID_PARAMS, "message": "Invalid params"}}
         call = ToolCall(self.agent, name, args)
+        hint = ""
         try:
-            d = self.interlock.check(call)
+            policy = self.interlock.policy.digest
+            answer = self.permits.take(call, policy) if self.permits else None
+            d = self.interlock.check(call, approval=answer)
+            if d.verdict is Verdict.HOLD and self.permits and not d.allowed:
+                hint = self._ask(self.permits, d, policy)
         except Exception as e:  # noqa: BLE001 - no decision (full disk, broken state) is a no
             print(f"interlock: check failed, call blocked: {e!r}", file=sys.stderr)
             message = f"agent-interlock could not check this call: {type(e).__name__}"
             return None, {"error": {"code": INTERNAL_ERROR, "message": message}}
         if not d.allowed:
-            return None, {"result": _blocked_result(d)}
+            return None, {"result": _blocked_result(d, hint)}
         return call, None
+
+    @staticmethod
+    def _ask(permits: PermitStore, d: Decision, policy: str) -> str:
+        if (id_ := permits.request(d, policy)) is None:
+            return ". Too many requests are waiting for an operator already"
+        return (
+            f". Request {id_} is waiting for an operator. Repeat exactly this call once it is "
+            f"approved; the approval holds for {permits.ttl_s:g} s and one attempt"
+        )
 
     def filter_tools(self, result: Any) -> None:
         """Drop tools the policy does not declare from a ``tools/list`` result (in place)."""
@@ -279,14 +301,22 @@ class McpGateway:
         return _encode(msg)
 
 
-def install_reload(gateway: McpGateway, policy_path: str | Path) -> None:
-    """SIGHUP reloads the policy. A broken file is rejected and the old policy stays."""
+def install_reload(gateway: McpGateway, policy_path: str | Path, self_test: bool = False) -> None:
+    """SIGHUP reloads the policy. A broken file is rejected and the old policy stays.
+
+    So is, with ``self_test``, a policy that lets a call through under a single fault.
+    """
     if not hasattr(signal, "SIGHUP"):
         return
 
     def reload(_sig: int, _frame: Any) -> None:
         try:
-            gateway.interlock.reload(Policy.from_file(policy_path), operator="SIGHUP")
+            policy = Policy.from_file(policy_path)
+            if self_test:
+                from .faults import require_pass
+
+                require_pass(policy)
+            gateway.interlock.reload(policy, operator="SIGHUP")
         except (PolicyError, OSError) as e:
             gateway.interlock.audit.event("policy_reload_failed", error=str(e))
             print(f"interlock: reload failed, keeping old policy: {e}", file=sys.stderr)
@@ -300,6 +330,7 @@ def run_stdio(
     policy_path: str | Path | None = None,
     stdin: IO[bytes] | None = None,
     stdout: IO[bytes] | None = None,
+    self_test: bool = False,
 ) -> int:
     """Launch the MCP server and relay stdio through the gateway until it exits."""
     cin = stdin or sys.stdin.buffer
@@ -349,7 +380,7 @@ def run_stdio(
                 pass
 
     if policy_path is not None:
-        install_reload(gateway, policy_path)
+        install_reload(gateway, policy_path, self_test)
 
     threading.Thread(target=client_to_server, daemon=True).start()
     pump = threading.Thread(target=server_to_client, daemon=True)

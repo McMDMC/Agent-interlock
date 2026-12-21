@@ -749,13 +749,19 @@ class _Handler(BaseHTTPRequestHandler):
                     self.gw.core.lost(work, "event stream ended before the result")
 
 
-def serve_http(gateway: HttpGateway, host: str, port: int, policy_path: str | None = None) -> None:
+def serve_http(
+    gateway: HttpGateway,
+    host: str,
+    port: int,
+    policy_path: str | None = None,
+    self_test: bool = False,
+) -> None:
     """Run until interrupted. SIGHUP reloads the policy (same as the stdio gateway)."""
     from .mcp_gateway import install_reload
 
     srv = gateway.serve(host, port)
     if policy_path is not None:
-        install_reload(gateway.core, policy_path)
+        install_reload(gateway.core, policy_path, self_test)
     print(
         f"interlock: MCP gateway on http://{host}:{srv.server_port}{gateway.path} "
         f"-> {gateway.upstream.geturl()}",

@@ -1,0 +1,55 @@
+# Second try: a pressure switch has to confirm the transmitter.
+# interlock faults examples/hydraulics/2_second_signal.toml   -> FAIL
+# Both signals come through one PLC. If its process image freezes, both lie.
+
+[interlock]
+lockout_after = 3
+
+[quantities.pressure]
+unit = "bar"
+range = [0, 250]
+
+[signals.pt1]                 # 4-20 mA transmitter, 0.5 % of 250 bar
+measures = "pressure"
+type = "analog"
+scale = [4, 20]
+tolerance = 1.25
+max_age_s = 1.0
+
+[signals.ps1]                 # contact closes ABOVE 4 bar: a broken wire looks like "no pressure"
+measures = "pressure"
+type = "switch"
+above = 4
+tolerance = 0.5
+max_age_s = 1.0
+
+[opcua]
+url = "opc.tcp://127.0.0.1:4840"
+
+[opcua.nodes]
+pt1 = "ns=2;s=HP01.PT1.raw_mA"
+ps1 = "ns=2;s=HP01.PS1.above_4bar"
+
+[tools.read_station]
+class = "read"
+params.station = { type = "string", enum = ["HP-01"] }
+
+[tools.lookup_manual]
+class = "read"
+params.code = { type = "string", pattern = "F[0-9]{3}", example = "F012" }
+
+[tools.create_ticket]
+class = "write"
+rate = { max = 5, per_s = 600 }
+params.title = { type = "string", max_len = 80 }
+params.text = { type = "string", max_len = 1000 }
+
+[tools.reset_fault]
+class = "actuate"
+require_approval = true
+params.station = { type = "string", enum = ["HP-01"] }
+
+[[tools.reset_fault.require]]
+quantity = "pressure"
+max = 5
+signals = 2                   # both must prove it, each on its own
