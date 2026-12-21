@@ -153,7 +153,8 @@ costs one append and one SHA-256.
 * The path check models a straight segment of one point (the TCP). Joint
   moves, links and tools are not covered.
 * Policy limits in `policies/robot_cell.toml` are illustrative.
-* The audit log is tamper-*evident*, not tamper-*proof*. Export it to
+* The audit log is tamper-*evident*, not tamper-*proof*, and the file alone
+  cannot show that its last lines were cut off. Export it to
   write-once storage (`audit-export --s3` with Object Lock) if an attacker
   could rewrite the whole file. Read-only local files stop accidents, not
   an administrator.

@@ -5,6 +5,10 @@ skipped elsewhere. Needs example_interfaces for the Fibonacci action.
 """
 
 import itertools
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 
@@ -57,6 +61,7 @@ input = "{p}/agent/fib"
 output = "{p}/fib"
 args = {{ order = "order" }}
 result_timeout_s = 20
+server_timeout_s = 1.0
 """
 
 _n = itertools.count()
@@ -75,15 +80,26 @@ class Harness(Node):
         )
         self.goals: list[int] = []
         self.slow = False
+        self.think_s = 0.0  # how long the robot takes to accept a goal
+        self.may_cancel = True
+        self.cancels = 0
         self.cancelled = threading.Event()
         self._server = ActionServer(
             self, Fibonacci, f"{p}/fib",
             execute_callback=self.execute,
-            goal_callback=lambda _g: GoalResponse.ACCEPT,
-            cancel_callback=lambda _h: CancelResponse.ACCEPT,
+            goal_callback=self.on_goal,
+            cancel_callback=self.on_cancel,
             callback_group=group,
         )  # fmt: skip
         self.client = ActionClient(self, Fibonacci, f"{p}/agent/fib", callback_group=group)
+
+    def on_goal(self, _goal):
+        time.sleep(self.think_s)
+        return GoalResponse.ACCEPT
+
+    def on_cancel(self, _handle):
+        self.cancels += 1
+        return CancelResponse.ACCEPT if self.may_cancel else CancelResponse.REJECT
 
     def execute(self, handle):
         self.goals.append(handle.request.order)
@@ -216,3 +232,56 @@ def test_agent_cancel_always_goes_through(rig):
     res = _wait(gh.get_result_async(), 5)
     assert res.status == 5  # canceled, as the agent asked
     assert any(r.get("by") == "agent" for r in il.audit.records if r["kind"] == "ros2_cancel")
+
+
+def test_goal_accepted_too_late_is_cancelled(rig):
+    il, h, _ = rig
+    assert h.client.wait_for_server(timeout_sec=5)
+    h.slow, h.think_s = True, 2.0  # server_timeout_s is 1
+    h.goal(3)
+    assert eventually(lambda: il.estop_latched)  # sent, no answer: state unknown
+    assert h.cancelled.wait(5)  # nobody follows this goal any more, so it must not run on
+    assert any(r.get("by") == "accepted too late" for r in il.audit.records)
+
+
+def test_refused_cancel_is_a_fault_and_is_repeated(rig):
+    il, h, _ = rig
+    assert h.client.wait_for_server(timeout_sec=5)
+    h.slow, h.may_cancel = True, False
+    gh = h.goal(3)
+    assert gh.accepted and eventually(lambda: h.goals == [3])
+    gh.cancel_goal_async()
+    assert eventually(lambda: il.estop_latched)
+    assert eventually(lambda: h.cancels >= 3)
+    lost = [r for r in il.audit.records if "refused to cancel" in str(r.get("error"))]
+    assert len(lost) == 1  # one fault, not one per try
+    h.may_cancel = True
+    assert h.cancelled.wait(3)  # the robot gives in: the next try stops it
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_stopping_the_gateway_stops_the_robot(ros, tmp_path, sig):
+    n = next(_n)
+    path = tmp_path / "policy.toml"
+    path.write_text(POLICY.format(n=n, p=f"/t{n}"))
+    h = Harness(n, f"/t{n}")
+    h.slow = True
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(h)
+    threading.Thread(target=ex.spin, daemon=True).start()
+    cli = [sys.executable, "-m", "agent_interlock.cli", "ros2", "--policy", str(path)]
+    cli += ["--audit", str(tmp_path / "audit.jsonl")]
+    gw = subprocess.Popen(cli, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+    try:
+        assert h.client.wait_for_server(timeout_sec=15)
+        assert h.goal(3).accepted and eventually(lambda: h.goals == [3])
+        assert eventually(lambda: (0.3, 0.0) in h.got, every=lambda: h.twist(0.3))
+        m = len(h.got)
+        gw.send_signal(sig)
+        assert gw.wait(10) == 0
+        assert eventually(lambda: (0.0, 0.0) in h.got[m:], timeout=3)
+        assert h.cancelled.wait(3)
+    finally:
+        gw.kill()
+        ex.shutdown()
+        h.destroy_node()

@@ -1,6 +1,49 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 (2026-12-21)
+
+A review of the code turned up ways to lose a stop or to pass a limit. Each
+one is reproduced by a test. Nothing in the policy format changes; policies
+that relied on the holes below are refused or denied now, as
+[docs/stability.md](docs/stability.md) allows for fail-open fixes.
+
+**Safety fixes**
+
+- An E-stop or lockout that is latched while an operator is still deciding
+  wins over their yes. Before, the approved call ran. The whole check is
+  repeated after the approval.
+- Deleting the state file or the Firestore document no longer clears an
+  E-stop on running gateways. They keep the latch and write it back. (With
+  no gateway running, a deleted file is still a cleared latch: protect it.)
+- `NaN`, `Infinity` and numbers too large for a float are refused for every
+  numeric param. Before, a param without `min`/`max` let them through and
+  `NaN` is inside no keep-out zone.
+- `nan` as a keep-out bound or trip limit, and a trip whose `when` names an
+  optional param, are refused at load: they switched the check off.
+- A trip fires when its field is `null`, a list or an object.
+- MCP gateway: half a surrogate pair in a tool result killed the reader
+  thread, and trips were never evaluated again while calls kept going out.
+  Such text passes now. A result that cannot be checked is a fault, and if
+  results can no longer be read, nothing more is forwarded.
+- ROS 2: Ctrl-C and SIGTERM ended the node before the zero velocity and the
+  cancels could leave. Both are sent now.
+- ROS 2: a goal the robot accepts after `server_timeout_s` is cancelled; a
+  cancel the robot refuses or ignores is a fault and is repeated.
+
+**Fixes**
+
+- `require_approval` with `rate = { max = 1 }` could never run: the approval
+  counted as a second request.
+- The gateway starts again after a power cut in the middle of an audit
+  record. The torn piece is moved to `<log>.torn-<time>` and an `audit_torn`
+  record says so. A failed write no longer forks the hash chain.
+- Deeply nested JSON gets a parse error instead of an exception.
+- README and COMPLIANCE no longer claim that every deletion in the audit log
+  is noticed. Records cut off at the end are not, unless the last hash is
+  kept elsewhere.
+
+**Docs**
+
 
 - README cut down to an overview with a demo GIF; the integration guides
   moved to `docs/adk.md`, `docs/mcp.md`, `docs/ros2.md`,

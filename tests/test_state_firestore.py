@@ -104,6 +104,21 @@ def test_latch_survives_restart(doc):
     assert fresh.check(MOVE).verdict is Verdict.LOCKOUT
 
 
+def test_deleting_the_document_does_not_clear_the_estop(doc):
+    a, b = (Interlock(Policy.from_file(CELL), store=store(doc)) for _ in range(2))
+    a.estop(source="plc", reason="door open")
+    assert eventually(lambda: b.estop_latched)
+    client().document(doc).delete()
+    a.lockout("rogue", operator="m")  # a write that would create the document anew
+    assert eventually(lambda: "rogue" in store(doc, poll_s=0).load()[0])
+    assert "door open" in store(doc, poll_s=0).load()[1]
+    client().document(doc).delete()  # and with nobody writing, the poller restores it
+    assert eventually(lambda: "door open" in (store(doc, poll_s=0).load()[1] or ""))
+    assert a.estop_latched and b.estop_latched
+    a.reset_estop(operator="m")
+    assert eventually(lambda: not b.estop_latched)
+
+
 def test_concurrent_lockouts_are_not_lost(doc):
     stores = [store(doc, poll_s=0) for _ in range(8)]
     for s in stores:
@@ -172,19 +187,19 @@ def test_slow_poll_cannot_undo_a_fresh_estop(doc):
     """A poll that read the old state must not overwrite an E-stop written meanwhile."""
     s = store(doc, poll_s=0)
     s.load()
-    real_read, started = s._read, threading.Event()
+    real_get, started = s._get, threading.Event()
 
-    def slow_read():
-        snap = real_read()
+    def slow_get():
+        snap = real_get()
         started.set()
         time.sleep(0.3)
         return snap
 
-    s._read = slow_read
+    s._get = slow_get
     poll = threading.Thread(target=s._poll_once)
     poll.start()
     started.wait(5)
-    s._read = real_read
+    s._get = real_get
     s.update(lambda locked, _: (locked, "stop (from t)"))
     poll.join()
     assert s.refresh() is None or s.refresh()[1] == "stop (from t)"

@@ -7,7 +7,9 @@ Lockouts and the E-stop are *latches*. Pass `state_path=` (Python) or
 * **Shared.** Every gateway pointing at the same file sees a change on its
   next check. One E-stop stops every agent on the host.
 * **Fail safe.** An unreadable state file latches the E-stop. Deleting the
-  file does not clear a latched E-stop in a running gateway.
+  file (or the Firestore document) clears nothing in a running gateway: it
+  keeps its latches and writes them back. With no gateway running, a deleted
+  file is a cleared E-stop, so only operators should be able to write there.
 
 **Across hosts (Firestore).** `--state firestore://latches/cell-1` (or
 `store=open_store("firestore://...")` in Python) puts the latches in one

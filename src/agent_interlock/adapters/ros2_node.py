@@ -15,7 +15,15 @@ real server on ``output`` and relays feedback and result. Cancels are always
 accepted and forwarded. A latched E-stop or lockout cancels running goals
 upstream. A goal that went out and gets no result within
 ``result_timeout_s``, or whose server disappears, is a fault (E-stop for
-classes in ``estop_on_fault``). On shutdown, running goals are cancelled.
+classes in ``estop_on_fault``). So is a cancel the robot refuses or does not
+answer; it is repeated every second while the goal runs. A goal the robot
+accepts only after ``server_timeout_s`` is cancelled as soon as it does. On
+shutdown, running goals are cancelled.
+
+Signals: rclpy's own SIGINT/SIGTERM handlers close the ROS context before
+any Python code runs, and nothing can be published after that: no zero
+velocity, no cancel. ``run()`` therefore installs its own and closes the
+context last.
 
 The agent must not be able to reach ``output`` directly. Enforce that with
 SROS2 access control (the agent's enclave may publish ``input`` topics
@@ -31,6 +39,8 @@ from typing import Any
 from ..engine import Interlock
 from .ros2 import ActionGate, Out, Ros2Config, VelocityGate
 
+_CANCEL_TERMINATED = 3  # action_msgs/srv/CancelGoal: the goal had already ended
+_CANCEL_RETRY_S = 1.0
 _STATUS = {4: "succeeded", 5: "canceled", 6: "aborted"}  # action_msgs/msg/GoalStatus
 
 
@@ -151,6 +161,7 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
                 sent = client.send_goal_async(handle.request, feedback_callback=relay)
                 upstream = _wait(sent, route.server_timeout_s)
                 if upstream is None:  # the request may have arrived: state unknown
+                    sent.add_done_callback(lambda f: self._cancel_late(f, route))
                     gate.lost(call, f"no answer to the goal request in {route.server_timeout_s} s")
                     handle.abort()
                     return atype.Result()
@@ -182,22 +193,47 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
                 callback_group=group,
             )
 
+        def _cancel_late(self, sent: Any, route: Any) -> None:
+            """The robot accepted a goal we had already given up on: nobody follows it. Stop it."""
+            late = None if sent.exception() else sent.result()
+            if late is not None and late.accepted:
+                il.audit.event(
+                    "ros2_cancel", agent=cfg.agent, tool=route.tool, by="accepted too late"
+                )
+                late.cancel_goal_async()
+
         def _follow(self, gate, call, client, handle, upstream, atype, route) -> Any:  # noqa: ANN001
             result_future = upstream.get_result_async()
             deadline = time.monotonic() + route.result_timeout_s
             server_gone_since: float | None = None
-            cancelled = False
+            cancel: Any = None  # the cancel request under way
+            asked = next_ask = 0.0  # when it was sent, when to repeat it
+            refused = False
             while not result_future.done():
                 now = time.monotonic()
                 why = None
-                if not cancelled and handle.is_cancel_requested:
-                    why = "agent"
-                elif not cancelled and (latch := gate.must_cancel()) is not None:
-                    why = latch
+                if cancel is None and now >= next_ask:
+                    if handle.is_cancel_requested:
+                        why = "agent"
+                    elif (latch := gate.must_cancel()) is not None:
+                        why = latch
                 if why is not None:
-                    gate.cancel_requested(call, by=why)
-                    upstream.cancel_goal_async()
-                    cancelled = True
+                    if next_ask == 0.0:  # one record, not one per repeat
+                        gate.cancel_requested(call, by=why)
+                    cancel, asked = upstream.cancel_goal_async(), now
+                    next_ask = now + _CANCEL_RETRY_S
+                problem = None
+                if cancel is not None and cancel.done():
+                    answer = None if cancel.exception() else cancel.result()
+                    if answer is None or not (
+                        answer.goals_canceling or answer.return_code == _CANCEL_TERMINATED
+                    ):
+                        problem, cancel = "robot refused to cancel the goal", None
+                elif cancel is not None and now - asked > route.server_timeout_s:
+                    problem, cancel = "robot did not answer the cancel request", None
+                if problem is not None and not refused and not result_future.done():
+                    refused = True
+                    gate.lost(call, problem)  # it was told to stop and moves on
                 if client.server_is_ready():
                     server_gone_since = None
                 elif server_gone_since is None:
@@ -247,15 +283,31 @@ def build_node(il: Interlock, cfg: Ros2Config) -> Any:
 
 
 def run(il: Interlock, cfg: Ros2Config, ros_args: list[str] | None = None) -> None:
+    import signal
+
     import rclpy
     from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
 
-    rclpy.init(args=["interlock", *(ros_args or [])])
+    stop = threading.Event()
+
+    def on_signal(signum: int, _frame: Any) -> None:
+        if stop.is_set():  # second Ctrl-C: do not make anyone wait
+            raise KeyboardInterrupt
+        stop.set()
+
+    # See the module docstring: with rclpy's handlers the stop would never leave.
+    rclpy.init(
+        args=["interlock", *(ros_args or [])], signal_handler_options=SignalHandlerOptions.NO
+    )
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, on_signal)
     node = build_node(il, cfg)
     executor = MultiThreadedExecutor(num_threads=max(4, 2 * len(cfg.actions) + 2))
     executor.add_node(node)
     try:
-        executor.spin()
+        while rclpy.ok() and not stop.is_set():
+            executor.spin_once(timeout_sec=0.1)  # bounded, so a signal is seen without traffic
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

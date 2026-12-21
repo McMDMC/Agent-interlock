@@ -49,7 +49,9 @@ Behaviour, chosen the way a drive enable is wired:
 | Goal needs approval (`require_approval`) | Rejected (no approval channel on ROS actions yet) |
 | Agent cancels a goal | Always forwarded, even when locked out. Stopping is never gated. |
 | Goal sent, no result in `result_timeout_s`, or the server vanishes | Fault: cancel upstream, E-stop for `estop_on_fault` classes |
-| Interlock shuts down | Zero velocity, running goals cancelled |
+| Robot refuses a cancel or does not answer it | Fault as above; the cancel is repeated every second while the goal runs |
+| Robot accepts a goal only after `server_timeout_s` | Fault, and the goal is cancelled as soon as it is accepted |
+| Interlock shuts down (Ctrl-C, SIGTERM) | Zero velocity, running goals cancelled. Not after `kill -9` or a power cut: the drive needs its own command timeout. |
 
 `cmd_vel` runs at 20-50 Hz. The audit log gets one record per *episode*
 (state change), plus how many messages and how long the previous state

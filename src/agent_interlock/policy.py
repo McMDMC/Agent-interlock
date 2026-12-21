@@ -39,13 +39,15 @@ class ParamRule:
         """Return a violation message, or None if the value is fine."""
         if self.type is not None and not _type_ok(self.type, value):
             return f"{self.name}: expected {self.type}, got {type(value).__name__}"
+        # NaN compares False against everything: it would slip past min/max and
+        # past a keep-out zone. Non-finite values are refused outright, whether
+        # or not this parameter has bounds.
+        if _is_number(value) and not _finite(value):
+            shown = repr(value) if isinstance(value, float) else "(integer too large)"
+            return f"{self.name}: non-finite value {shown}"
         if self.min is not None or self.max is not None:
             if not _is_number(value):
                 return f"{self.name}: expected a number for range check"
-            # NaN compares False against everything and would slip past both
-            # bounds, so non-finite values are rejected outright.
-            if not math.isfinite(value):
-                return f"{self.name}: non-finite value {value!r}"
             if self.min is not None and value < self.min:
                 return f"{self.name}={value} below min {self.min}"
             if self.max is not None and value > self.max:
@@ -150,11 +152,13 @@ class Trip:
             value = value.get(key, _MISSING) if isinstance(value, dict) else _MISSING
             if value is _MISSING:
                 return f"{self.field} missing from tool result"
+        if value is None or isinstance(value, list | dict):
+            return f"{self.field} is not a usable reading: {str(value)[:80]}"
         if self.values is not None and value in self.values:
             return f"{self.field}={value!r}"
         if self.min is not None or self.max is not None:
-            if not _is_number(value) or not math.isfinite(value):
-                return f"{self.field}={value!r} is not a finite number"
+            if not _is_number(value) or not _finite(value):
+                return f"{self.field}={str(value)[:80]} is not a finite number"
             if self.min is not None and value < self.min:
                 return f"{self.field}={value} below {self.min}"
             if self.max is not None and value > self.max:
@@ -285,6 +289,8 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
         for axis, rng in box.items():
             if not (isinstance(rng, list) and len(rng) == 2 and all(map(_is_number, rng))):
                 raise PolicyError(f"{where}.keepout[{box_name}].{axis} must be [lo, hi]")
+            if any(map(math.isnan, rng)):  # inf is a legitimate open end, nan switches the zone off
+                raise PolicyError(f"{where}.keepout[{box_name}].{axis} must not be nan")
             bounds[axis] = (float(min(rng)), float(max(rng)))
         if not bounds:
             raise PolicyError(f"{where}.keepout[{box_name}] has no axes")
@@ -309,7 +315,7 @@ def _tool_rule(name: str, spec: dict[str, Any]) -> ToolRule:
             rate = RateLimit(int(r["max"]), float(r["per_s"]))
         except (KeyError, TypeError, ValueError) as e:
             raise PolicyError(f"{where}.rate needs max and per_s: {e}") from None
-        if rate.max_calls < 1 or rate.per_s <= 0:
+        if rate.max_calls < 1 or not math.isfinite(rate.per_s) or rate.per_s <= 0:
             raise PolicyError(f"{where}.rate must have max >= 1 and per_s > 0")
 
     agents = spec.get("agents")
@@ -379,8 +385,8 @@ def _trip(where: str, i: int, spec: dict[str, Any], params: dict[str, ParamRule]
         raise PolicyError(f"{where}.in must be a non-empty list")
     lo, hi = spec.get("min"), spec.get("max")
     for k, v in (("min", lo), ("max", hi)):
-        if v is not None and not _is_number(v):
-            raise PolicyError(f"{where}.{k} must be a number")
+        if v is not None and (not _is_number(v) or not math.isfinite(v)):
+            raise PolicyError(f"{where}.{k} must be a number (and finite)")
     if lo is not None and hi is not None and lo > hi:
         raise PolicyError(f"{where}: min {lo} > max {hi}")
     if values is None and lo is None and hi is None:
@@ -391,6 +397,9 @@ def _trip(where: str, i: int, spec: dict[str, Any], params: dict[str, ParamRule]
     # A typo in `when` would silently disarm the trip. Fail at load instead.
     if bad := set(when) - set(params):
         raise PolicyError(f"{where}.when uses undeclared params {sorted(bad)}")
+    # So would an optional one: the agent leaves it out and the trip never applies.
+    if bad := {k for k in when if not params[k].required}:
+        raise PolicyError(f"{where}.when uses optional params {sorted(bad)}; make them required")
     return Trip(
         name=name,
         field=field_,
@@ -441,6 +450,14 @@ def _param_rule(where: str, name: str, spec: dict[str, Any]) -> ParamRule:
 
 def _is_number(v: Any) -> bool:
     return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def _finite(v: int | float) -> bool:
+    """math.isfinite, but False (not OverflowError) for an int no float can hold."""
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _type_ok(t: str, v: Any) -> bool:

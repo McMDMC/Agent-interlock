@@ -32,6 +32,7 @@ argument than the one the interlock checked.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import signal
 import subprocess
@@ -52,8 +53,22 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 
+def dumps(msg: Any) -> str:
+    """Compact JSON that always encodes to UTF-8.
+
+    A lone surrogate (half an emoji, cut by a string slice) is legal in JSON
+    as an escape but not in UTF-8. Such a message is written with escapes.
+    """
+    text = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return json.dumps(msg, separators=(",", ":"))
+    return text
+
+
 def _encode(msg: dict[str, Any]) -> bytes:
-    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    return dumps(msg).encode() + b"\n"
 
 
 def _error(id_: Any, code: int, message: str) -> bytes:
@@ -142,7 +157,12 @@ class McpGateway:
         if not isinstance(name, str) or not isinstance(args, dict):
             return None, {"error": {"code": INVALID_PARAMS, "message": "Invalid params"}}
         call = ToolCall(self.agent, name, args)
-        d = self.interlock.check(call)
+        try:
+            d = self.interlock.check(call)
+        except Exception as e:  # noqa: BLE001 - no decision (full disk, broken state) is a no
+            print(f"interlock: check failed, call blocked: {e!r}", file=sys.stderr)
+            message = f"agent-interlock could not check this call: {type(e).__name__}"
+            return None, {"error": {"code": INTERNAL_ERROR, "message": message}}
         if not d.allowed:
             return None, {"result": _blocked_result(d)}
         return call, None
@@ -177,6 +197,20 @@ class McpGateway:
             content = result["content"] = []
         content.append({"type": "text", "text": f"agent-interlock: E-stop latched: {reason}"})
 
+    def settle(self, call: ToolCall, msg: dict[str, Any]) -> dict[str, Any]:
+        """``after_call``, but a result that cannot be checked is a fault, not a pass.
+
+        Returns the message for the client.
+        """
+        try:
+            self.after_call(call, msg)
+            return msg
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, nobody read the sensor
+            self.lost(call, f"result could not be checked: {type(e).__name__}")
+            message = "agent-interlock could not check the result"
+            error = {"code": INTERNAL_ERROR, "message": message}
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": error}
+
     def lost(self, call: ToolCall, why: str) -> str | None:
         """An allowed call went out and its outcome is unknown. Same handling as a fault."""
         return self.interlock.fault(call, OutcomeUnknown(why))
@@ -195,7 +229,7 @@ class McpGateway:
             return None, None
         try:
             msg = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None, _error(None, PARSE_ERROR, "Parse error")
         if not isinstance(msg, dict):
             # JSON-RPC batches were removed from MCP; refuse rather than inspect half of one.
@@ -241,7 +275,7 @@ class McpGateway:
             if known and call is None:
                 self.filter_tools(msg.get("result"))
             elif call is not None:
-                self.after_call(call, msg)
+                msg = self.settle(call, msg)
         return _encode(msg)
 
 
@@ -271,6 +305,7 @@ def run_stdio(
     cin = stdin or sys.stdin.buffer
     cout = stdout or sys.stdout.buffer
     out_lock = threading.Lock()
+    blind = threading.Event()  # set when server output can no longer be checked
     proc = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert proc.stdin is not None and proc.stdout is not None
 
@@ -285,7 +320,7 @@ def run_stdio(
                 fwd, reply = gateway.from_client(line)
                 if reply:
                     to_client(reply)
-                if fwd:
+                if fwd and not blind.is_set():
                     proc.stdin.write(fwd)
                     proc.stdin.flush()
         except (BrokenPipeError, ValueError):
@@ -297,9 +332,21 @@ def run_stdio(
                 pass
 
     def server_to_client() -> None:
-        for line in proc.stdout:
-            if (out := gateway.from_server(line)) is not None:
-                to_client(out)
+        try:
+            for line in proc.stdout:
+                if (out := gateway.from_server(line)) is not None:
+                    to_client(out)
+        except Exception as e:  # noqa: BLE001
+            # Results can no longer be checked or delivered. Letting calls run
+            # on would mean trips that nobody evaluates: stop forwarding, shut
+            # the server down, keep its pipe empty so that it can exit. Calls
+            # still open are then faulted by drain().
+            blind.set()
+            print(f"interlock: server output lost, shutting down: {e!r}", file=sys.stderr)
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.close()
+            for _ in proc.stdout:
+                pass
 
     if policy_path is not None:
         install_reload(gateway, policy_path)

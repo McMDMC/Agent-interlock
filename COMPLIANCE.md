@@ -143,8 +143,11 @@ costs little either way.
 
 **How records are kept**
 
-* Hash-chained JSONL (`audit.jsonl`): editing or deleting a line breaks
-  the chain (`interlock verify-audit`). Tamper-evident, not tamper-proof.
+* Hash-chained JSONL (`audit.jsonl`): editing a line, or deleting one from
+  the start or the middle, breaks the chain (`interlock verify-audit`).
+  Cutting off the *last* lines does not: the file alone cannot show that
+  something came after them. Export regularly (below), then the last hash
+  is on record elsewhere. Tamper-evident, not tamper-proof.
 * `interlock audit-export LOG --out DIR --profile 1y|5y`: verifies the
   chain and writes a read-only segment plus manifest (SHA-256, first and
   last record, versions, policy hashes, `retain_until`). Successive

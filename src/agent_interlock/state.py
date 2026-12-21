@@ -39,6 +39,7 @@ class LatchStore:
         self.path = Path(path)
         self._lockfile = self.path.with_name(self.path.name + ".lock")
         self._sig: tuple[int, int, int] | None = None
+        self._last: Latches | None = None  # what an existing file last held, for restore
 
     def _stat(self) -> tuple[int, int, int] | None:
         try:
@@ -50,7 +51,13 @@ class LatchStore:
     def load(self) -> Latches:
         self._sig = self._stat()
         if self._sig is None:
-            return {}, None
+            # Never there: nothing latched yet. Gone: keep what it held.
+            locked, estop = self._last or ({}, None)
+            return dict(locked), estop
+        self._last = self._parse()
+        return dict(self._last[0]), self._last[1]
+
+    def _parse(self) -> Latches:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             locked = data.get("locked_out", {})
@@ -64,10 +71,14 @@ class LatchStore:
     def refresh(self) -> Latches | None:
         """Return the file's state if another writer changed it since we last looked.
 
-        A file that disappears keeps the in-memory latches (returns None):
-        deleting the file must not be a way to clear an E-stop.
+        Deleting the file must not be a way to clear an E-stop. A file that
+        disappears keeps the in-memory latches (returns None) and is written
+        back at once, so the next writer or a restarted process finds them.
         """
         sig = self._stat()
+        if sig is None and self._last is not None:
+            self.update(lambda locked, estop: (locked, estop))
+            return None
         if sig is None or sig == self._sig:
             return None
         return self.load()
@@ -88,6 +99,7 @@ class LatchStore:
                 Path(tmp).unlink(missing_ok=True)
                 raise
             self._sig = self._stat()
+            self._last = (dict(locked), estop)
             return locked, estop
 
     commit = update  # the file store never defers a write

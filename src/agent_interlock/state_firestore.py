@@ -95,15 +95,21 @@ class FirestoreLatchStore:
         self._last_ok = float("-inf")  # clock() of the last successful read or write
         self._last_try = float("-inf")
         self._shown: Latches | None = None  # what refresh()/load() last handed out
+        self._seen = False  # the document existed: if it is gone now, someone deleted it
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     # ---------------------------------------------------------------- reads
 
-    def _read(self) -> Latches:
+    def _get(self) -> tuple[bool, Latches]:
+        """(document exists, latches). A deleted document keeps the latches it last held."""
         # retry=None: the client's default retry runs for up to a minute; we poll anyway.
         snap = self._ref.get(retry=None, timeout=self.timeout_s)
-        return _parse(snap.to_dict() if snap.exists else None)
+        if snap.exists:
+            self._seen = True
+            return True, _parse(snap.to_dict())
+        with self._lock:
+            return False, (dict(self._remote[0]), self._remote[1]) if self._seen else ({}, None)
 
     def _poll_once(self) -> None:
         # Under the writer lock: a read that started before our own write must
@@ -112,7 +118,10 @@ class FirestoreLatchStore:
             with self._lock:
                 self._last_try = self._clock()
             try:
-                remote = self._read()
+                exists, remote = self._get()
+                if not exists and self._seen:
+                    # Deleting the document must not clear an E-stop: write it back.
+                    self._transact([])
             except Exception:  # noqa: BLE001 - any client/transport error: "can't see the state"
                 return
             with self._lock:
@@ -166,18 +175,17 @@ class FirestoreLatchStore:
         from google.cloud import firestore
         from google.cloud.firestore_v1.field_path import FieldPath
 
-        snap = self._ref.get(retry=None, timeout=self.timeout_s)
-        before = _parse(snap.to_dict() if snap.exists else None)
+        exists, before = self._get()
         locked, estop = before
         if estop == UNREADABLE:
             locked = {}
         for fn in fns:
             locked, estop = fn(dict(locked), estop)
         now = time.time()
-        if not snap.exists or before[1] == UNREADABLE:
+        if not exists or before[1] == UNREADABLE:
             # merge=True: two hosts creating the document at once both keep their keys.
             doc = {"locked_out": locked, "estop": estop, "updated": now}
-            self._ref.set(doc, merge=not snap.exists, retry=None, timeout=self.timeout_s)
+            self._ref.set(doc, merge=not exists, retry=None, timeout=self.timeout_s)
         else:
             changes: dict[str, Any] = {"updated": now}
             for agent, why in locked.items():
@@ -190,6 +198,7 @@ class FirestoreLatchStore:
             self._ref.update(changes, retry=None, timeout=self.timeout_s)
         with self._lock:
             self._remote = (locked, estop)
+            self._seen = True
             self._last_ok = self._clock()
 
     def commit(self, fn: Apply) -> Latches:
