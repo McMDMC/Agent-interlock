@@ -13,6 +13,7 @@ whatever a single broken sensor says.
 ```bash
 pip install -e ".[mcp,opcua]"
 python examples/hydraulics/demo.py      # about 20 s, no LLM, no Docker
+python examples/hydraulics/demo.py --step   # for a talk: Enter starts the next part
 ```
 
 Station (OPC UA), MCP server and gateway run as separate processes and talk

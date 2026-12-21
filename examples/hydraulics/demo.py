@@ -1,7 +1,7 @@
 """The whole story on one machine, without an LLM and without Docker.
 
     pip install "mcm-agent-interlock[mcp,opcua]"
-    python examples/hydraulics/demo.py
+    python examples/hydraulics/demo.py            # --step: wait for Enter between the parts
 
 Station (OPC UA), MCP server and gateway are separate processes and talk
 over real sockets. The "agent" is a fixed list of tool calls: what is shown
@@ -119,6 +119,8 @@ class Demo:
 
 
 def headline(text: str) -> None:
+    if "--step" in sys.argv and not text.startswith("1."):
+        input("\n[Enter] ")
     print(f"\n{text}\n{'-' * len(text)}")
 
 
