@@ -274,6 +274,9 @@ def test_stopping_the_gateway_stops_the_robot(ros, tmp_path, sig):
     gw = subprocess.Popen(cli, env={**os.environ, "PYTHONUNBUFFERED": "1"})
     try:
         assert h.client.wait_for_server(timeout_sec=15)
+        # We know the gateway now, but it may not know us yet, and then its answer is lost.
+        # A goal that is refused anyway shows when answers get through.
+        assert eventually(lambda: h.goal(99) is not None, timeout=20)
         assert h.goal(3).accepted and eventually(lambda: h.goals == [3])
         assert eventually(lambda: (0.3, 0.0) in h.got, every=lambda: h.twist(0.3))
         m = len(h.got)

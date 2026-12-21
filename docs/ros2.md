@@ -73,6 +73,10 @@ Tested against rclpy on `ros:jazzy-ros-base` and `ros:lyrical-ros-base`
 in CI (`tests/test_ros2_node.py`), decision logic without ROS in
 `tests/test_ros2.py`.
 
+Right after start-up, ROS 2 may already show the agent the action server while
+the interlock has not discovered the agent yet. The answer to a goal sent in
+that moment is lost, although the goal can be running. An agent that gets no
+answer must ask for the state or cancel, not send the goal again.
 
 ---
 [← README](../README.md)
